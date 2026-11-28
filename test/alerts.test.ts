@@ -214,6 +214,33 @@ describe('resolving what’s gone', () => {
   })
 })
 
+describe('resolving by absence needs every finding judged', () => {
+  const unjudged = (check: string) => fail(check, 'high', 'not-checked')
+  const of = async (suite: string) => Object.fromEntries((await alerts()).filter((x) => x.suite === suite).map((x) => [x.check, [x.status, x.lastResult]]))
+
+  it('A5: recording directly as complete resolves nothing by absence when one finding is not checked', async () => {
+    await recordFindings(payload, opts, 'a5', [fail('a5-z')])
+    const r = await recordFindings(payload, opts, 'a5', [pass('a5-x'), unjudged('a5-y')], undefined, { complete: true })
+    expect(r).toMatchObject({ resolved: 0, swept: false })
+    expect(await of('a5')).toEqual({ 'a5-z': ['open', 'fail'], 'a5-y': ['open', 'not-checked'] })
+  })
+
+  it('A7: a pass still resolves its own alert during a run that isn’t full, and a not-checked keeps its own open', async () => {
+    await recordFindings(payload, opts, 'a7', [fail('a7-private-parent'), fail('a7-kept')])
+    const r = await recordFindings(payload, opts, 'a7', [pass('a7-private-parent'), unjudged('a7-kept')], undefined, { complete: true })
+    expect(r.resolved).toBe(1)
+    expect(await of('a7')).toEqual({ 'a7-private-parent': ['resolved', 'pass'], 'a7-kept': ['open', 'not-checked'] })
+  })
+
+  it('says it swept only after a full run of passes and fails that claims to be complete', async () => {
+    const swept = async (findings: Finding[], complete?: boolean) => (await recordFindings(payload, opts, 'swept', findings, undefined, { complete })).swept
+    expect(await swept([pass('s1'), fail('s2')], true)).toBe(true)
+    expect(await swept([pass('s1'), fail('s2')])).toBe(false)
+    expect(await swept([], true)).toBe(false)
+    expect(await swept([unjudged('s2')], true)).toBe(false)
+  })
+})
+
 describe('write probes', () => {
   it('refuses to start with a write suite unless allowWriteProbes is on', () => {
     const writer = { run: async () => [], writes: true as const }

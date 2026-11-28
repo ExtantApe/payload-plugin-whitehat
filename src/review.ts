@@ -2,7 +2,9 @@ import { types as utilTypes } from 'node:util'
 
 import { createLocalReq, type Payload, type PayloadRequest } from 'payload'
 
+import { cleanUp, noteMade, startingIds, type Made } from './cleanup.js'
 import type { Finding, Severity, Viewer } from './index.js'
+import { writeRefusal } from './writeGate.js'
 
 /**
  * Checks for bug classes that human security review keeps finding in Payload plugins. They run from a plugin
@@ -14,12 +16,14 @@ import type { Finding, Severity, Viewer } from './index.js'
  *
  * Probes write on purpose (that is how a hole shows): they try to create, change and delete rows, and a probe
  * that works leaves the change behind. Run them on a throwaway database, and give the checks a `seed` or clean up.
+ * `runServerBackDoorCheck` writes by itself, so it needs `allowWrites: true`, and it deletes the rows its create
+ * probes made. The other checks here only run the callbacks you give them, and can't stop those from writing.
  */
 
 /** A status counts only when it is a real integer number: '403', 403n, [403] and an object with valueOf are not one. */
 const intStatus = (v: unknown): number => (typeof v === 'number' && Number.isInteger(v) ? v : NaN)
 /** The HTTP status of an error, or NaN. Never throws: a getter that throws reads as NaN. */
-const statusOf = (e: unknown): number => {
+export const statusOf = (e: unknown): number => {
   try {
     const s = snapshot(e)
     return s.unreadable ? NaN : s.status
@@ -340,7 +344,7 @@ export function isDatabaseError(error: unknown): boolean {
  * predicate says. The database test (error fields) runs first; the predicate only sees
  * errors that pass it.
  */
-function guardRefusal(custom: ((error: unknown) => boolean) | undefined): (error: unknown) => boolean {
+export function guardRefusal(custom: ((error: unknown) => boolean) | undefined): (error: unknown) => boolean {
   if (custom === undefined) return isRefusal
   if (typeof custom !== 'function') throw new Error(`config error: option "isRefusal" must be a function that takes the error, not ${custom === null ? 'null' : typeof custom}.`)
   return (error) => {
@@ -502,9 +506,9 @@ export function isRefusal(error: unknown): boolean {
     return false
   }
 }
-const clip = (s: string, n = 100) => (s.length > n ? `${s.slice(0, n)}…` : s)
+export const clip = (s: string, n = 100) => (s.length > n ? `${s.slice(0, n)}…` : s)
 /** The message and `data` of an error as text. Never throws: an error whose properties throw reads as "(unreadable error)". */
-const messageOf = (e: unknown): string => {
+export const messageOf = (e: unknown): string => {
   try {
     const snap = snapshot(e ?? String(e))
     return snap.unreadable && snap.text === '' ? '(unreadable error)' : snap.text
@@ -512,7 +516,7 @@ const messageOf = (e: unknown): string => {
     return '(unreadable error)'
   }
 }
-const note = (check: string, title: string, role: string, how: string, path?: string, severity: Severity = 'high'): Finding => ({ check, title, severity, status: 'not-checked', role, path, how })
+export const note = (check: string, title: string, role: string, how: string, path?: string, severity: Severity = 'high'): Finding => ({ check, title, severity, status: 'not-checked', role, path, how })
 
 // ---------------------------------------------------------------------------------------------------------
 // 1. Response-difference probe
@@ -560,7 +564,7 @@ const sortKeys = (v: unknown, depth = 0): unknown => {
   if (typeof toJSON === 'function') return v
   return Object.fromEntries(Object.keys(o).sort().map((k) => [k, sortKeys(o[k], depth + 1)]))
 }
-const json = (v: unknown): string => {
+export const json = (v: unknown): string => {
   try {
     return JSON.stringify(sortKeys(v)) ?? 'undefined'
   } catch {
@@ -819,13 +823,21 @@ export type ProtectedCollection = {
  * marker, or a bare 401, 403 or 404 on the entry). Its message is never read: Payload's own bulk entries carry only
  * text, so they are "not-checked" until the plugin adds a status or the marker. Pass your own `isRefusal` for any other
  * shape. A database error is never a refusal whatever you pass: it is tested first, by `codeName`, `code`, `errorLabels` and `cause`.
+ *
+ * It writes, so it refuses to run, and touches nothing, without `allowWrites: true` (see `writeGate.ts`). The rows
+ * its create probes made are deleted when each collection is done; updates and deletes that got through aren't undone.
  */
-export async function runServerBackDoorCheck(payload: Payload, collections: ProtectedCollection[], options: { isRefusal?: (error: unknown) => boolean } = {}): Promise<Finding[]> {
+export async function runServerBackDoorCheck(payload: Payload, collections: ProtectedCollection[], options: { allowWrites?: boolean; isRefusal?: (error: unknown) => boolean } = {}): Promise<Finding[]> {
+  const why = writeRefusal(options.allowWrites)
+  const check = 'server-code-back-door'
+  if (why !== null) return collections.map((c) => note(check, `${c.slug}: server-code back doors are closed`, c.identity.role, why, `${c.slug} · writes`))
   const out: Finding[] = []
   const refusal = guardRefusal(options.isRefusal)
+  const { start, ready } = await startingIds(payload, collections.map((c) => c.slug))
   type Result = { docs?: unknown[]; errors?: { message?: string }[] }
   type Ran = { refused?: boolean; createdId?: string | number }
   for (const c of collections) {
+    const made: Made[] = []
     const role = c.identity.role
     const base = { collection: c.slug as never, user: c.identity.user as never }
     const server = { collection: c.slug as never, overrideAccess: true as const }
@@ -837,7 +849,11 @@ export async function runServerBackDoorCheck(payload: Payload, collections: Prot
       if (other) throw Object.assign(new Error(`bulk operation error: ${clip(messageOf(other), 80)}`), { crash: true })
       return { refused: (res.docs?.length ?? 0) === 0 && errors.length > 0 }
     }
-    const created = (doc: unknown): Ran => ({ createdId: (doc as { id?: string | number } | null)?.id })
+    const created = (doc: unknown): Ran => {
+      const createdId = (doc as { id?: string | number } | null)?.id
+      noteMade(made, c.slug, createdId)
+      return { createdId }
+    }
     type Probe = { id: string; title: string; kind: 'update' | 'delete' | 'create'; run: (id: string | number) => Promise<Ran> }
     const probes: Probe[] = [
       { id: 'bulk-update', kind: 'update', title: 'Bulk update with a where', run: async () => bulk(await payload.update({ ...base, where: c.protectedWhere as never, data: c.data as never, overrideAccess: false })) },
@@ -866,85 +882,89 @@ export async function runServerBackDoorCheck(payload: Payload, collections: Prot
     const pick = (doc: unknown) => Object.fromEntries(dataKeys.map((k) => [k, (doc as Record<string, unknown> | null)?.[k]]))
     const readAll = async () => ((await payload.find({ collection: c.slug as never, where: c.protectedWhere as never, limit: 100, depth: 0, pagination: false, overrideAccess: true })).docs as { id: string | number }[])
     const readOne = async (id: string | number) => (await payload.findByID({ collection: c.slug as never, id, depth: 0, overrideAccess: true, disableErrors: true })) as { id: string | number } | null
-    for (const p of probes) {
-      const check = 'server-code-back-door'
-      const title = `${c.slug}: ${p.title} is refused`
-      const path = `${c.slug} · ${p.id}`
-      try {
-        await c.seed()
-        const before = await readAll()
-        const row = before[0]?.id
-        if (row === undefined) {
-          out.push(note(check, title, role, 'After seeding, no row matched protectedWhere, so there was nothing to try.', path))
-          continue
-        }
-        let ran: Ran
-        let refused = false
+    try {
+      for (const p of probes) {
+        const title = `${c.slug}: ${p.title} is refused`
+        const path = `${c.slug} · ${p.id}`
         try {
-          ran = await p.run(row)
-          refused = Boolean(ran.refused)
-        } catch (e) {
-          if ((e as { crash?: boolean }).crash || !refusal(e)) {
-            out.push(note(check, title, role, `The probe failed with an error that isn’t a refusal: ${clip(messageOf(e), 120)}`, path))
+          ready(c.slug)
+          await c.seed()
+          const before = await readAll()
+          const row = before[0]?.id
+          if (row === undefined) {
+            out.push(note(check, title, role, 'After seeding, no row matched protectedWhere, so there was nothing to try.', path))
             continue
           }
-          ran = {}
-          refused = true
-        }
-        // Read the rows again: an answer without an error doesn't say anything changed.
-        let allowed = false
-        let how = refused ? 'Refused.' : ''
-        if (p.kind === 'create') {
-          allowed = ran.createdId !== undefined && (await readOne(ran.createdId)) !== null
-          if (!refused) how = allowed ? '' : 'The create answered without an error, but no new row exists.'
-        } else if (p.kind === 'delete') {
-          const gone = (await Promise.all(before.map((d) => readOne(d.id)))).some((d) => d === null)
-          allowed = gone
-          if (!refused && !gone) how = 'The delete answered without an error, but the row is still there.'
-        } else {
-          const now = await Promise.all(before.map((d) => readOne(d.id)))
-          allowed = before.some((d, i) => json(pick(d)) !== json(pick(now[i])))
-          if (!allowed && !refused) {
-            // Nothing changed and nothing was refused. Is that a lock, or can `data` not change the row at all?
-            if (before.every((d) => json(pick(d)) === json(c.data))) {
-              out.push(note(check, title, role, 'The fields in data already hold those values, so a change couldn’t show. Use values that differ from the seeded row.', path))
+          let ran: Ran
+          let refused = false
+          try {
+            ran = await p.run(row)
+            refused = Boolean(ran.refused)
+          } catch (e) {
+            if ((e as { crash?: boolean }).crash || !refusal(e)) {
+              out.push(note(check, title, role, `The probe failed with an error that isn’t a refusal: ${clip(messageOf(e), 120)}`, path))
               continue
             }
-            const known = fieldNames(c.slug)
-            const unknown = known ? dataKeys.filter((k) => !known.has(k)) : []
-            if (unknown.length) {
-              out.push(note(check, title, role, `The update changed nothing, and ${unknown.join(', ')} ${unknown.length === 1 ? 'isn’t a field' : 'aren’t fields'} of ${c.slug}, so data may have a typo. Nothing was learned.`, path))
-              continue
-            }
-            await c.seed()
-            const fresh = await readAll()
-            const target = fresh[0]
-            let writable = false
-            if (target) {
-              await payload.db.updateOne({ collection: c.slug as never, id: target.id, data: c.data as never, req: {} as never, returning: false } as never)
-              writable = json(pick(await readOne(target.id))) === json(Object.fromEntries(dataKeys.map((k) => [k, c.data[k]])))
-            }
-            await c.seed()
-            if (!writable) {
-              out.push(note(check, title, role, 'The update changed nothing, and writing data straight through the database didn’t change the row either, so data may not be writable. Nothing was learned.', path))
-              continue
-            }
-            how = 'The update answered without an error, but the field kept its old value (a silent lock).'
+            ran = {}
+            refused = true
           }
+          // Read the rows again: an answer without an error doesn't say anything changed.
+          let allowed = false
+          let how = refused ? 'Refused.' : ''
+          if (p.kind === 'create') {
+            allowed = ran.createdId !== undefined && (await readOne(ran.createdId)) !== null
+            if (!refused) how = allowed ? '' : 'The create answered without an error, but no new row exists.'
+          } else if (p.kind === 'delete') {
+            const gone = (await Promise.all(before.map((d) => readOne(d.id)))).some((d) => d === null)
+            allowed = gone
+            if (!refused && !gone) how = 'The delete answered without an error, but the row is still there.'
+          } else {
+            const now = await Promise.all(before.map((d) => readOne(d.id)))
+            allowed = before.some((d, i) => json(pick(d)) !== json(pick(now[i])))
+            if (!allowed && !refused) {
+              // Nothing changed and nothing was refused. Is that a lock, or can `data` not change the row at all?
+              if (before.every((d) => json(pick(d)) === json(c.data))) {
+                out.push(note(check, title, role, 'The fields in data already hold those values, so a change couldn’t show. Use values that differ from the seeded row.', path))
+                continue
+              }
+              const known = fieldNames(c.slug)
+              const unknown = known ? dataKeys.filter((k) => !known.has(k)) : []
+              if (unknown.length) {
+                out.push(note(check, title, role, `The update changed nothing, and ${unknown.join(', ')} ${unknown.length === 1 ? 'isn’t a field' : 'aren’t fields'} of ${c.slug}, so data may have a typo. Nothing was learned.`, path))
+                continue
+              }
+              await c.seed()
+              const fresh = await readAll()
+              const target = fresh[0]
+              let writable = false
+              if (target) {
+                await payload.db.updateOne({ collection: c.slug as never, id: target.id, data: c.data as never, req: {} as never, returning: false } as never)
+                writable = json(pick(await readOne(target.id))) === json(Object.fromEntries(dataKeys.map((k) => [k, c.data[k]])))
+              }
+              await c.seed()
+              if (!writable) {
+                out.push(note(check, title, role, 'The update changed nothing, and writing data straight through the database didn’t change the row either, so data may not be writable. Nothing was learned.', path))
+                continue
+              }
+              how = 'The update answered without an error, but the field kept its old value (a silent lock).'
+            }
+          }
+          out.push({
+            check,
+            title,
+            severity: 'high',
+            status: allowed ? 'fail' : 'pass',
+            role,
+            path,
+            how: allowed ? `The rule was skipped: ${p.title.toLowerCase()} got through.` : how || 'Refused.',
+            reproduce: allowed ? `From server code, call payload.${p.kind} on ${c.slug} (${p.id}).` : undefined,
+          })
+        } catch (e) {
+          out.push(note(check, title, role, `The probe could not run: ${clip(messageOf(e), 120)}`, path))
         }
-        out.push({
-          check,
-          title,
-          severity: 'high',
-          status: allowed ? 'fail' : 'pass',
-          role,
-          path,
-          how: allowed ? `The rule was skipped: ${p.title.toLowerCase()} got through.` : how || 'Refused.',
-          reproduce: allowed ? `From server code, call payload.${p.kind} on ${c.slug} (${p.id}).` : undefined,
-        })
-      } catch (e) {
-        out.push(note(check, title, role, `The probe could not run: ${clip(messageOf(e), 120)}`, path))
       }
+    } finally {
+      out.push(...(await cleanUp(payload, made, start, { check, collection: c.slug, role })))
     }
   }
   return out

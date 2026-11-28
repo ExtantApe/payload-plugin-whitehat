@@ -1,6 +1,10 @@
 # Review-finding checks
 
-Six checks for classes of bug that human security review keeps finding in Payload plugins. They are plain functions a plugin repo runs in its own Vitest suite or CI against a Payload instance. Like the rest of Whitehat they report and never fix, and findings carry a severity. The probes do write: they try to create, change and delete rows in the collections you name, and a probe that gets through leaves its change behind, so run them on a throwaway database with made-up users and records (the in-memory MongoDB the plugin's own tests use is the usual choice) and give them a `seed`.
+Runtime checks and a small source lint for classes of bug that matter in Payload plugins. They are plain functions a plugin repo runs in its own Vitest suite or CI against a Payload instance. Like the rest of Whitehat they report and never fix, and findings carry a severity. The probes do write: they try to create, change and delete rows in the collections you name, and an update or delete that gets through isn't undone, so run them on a throwaway database with made-up users and records (the in-memory MongoDB the plugin's own tests use is the usual choice) and give them a `seed`.
+
+`runServerBackDoorCheck` and the checks in sections 7 to 9 write by themselves. Each one refuses to run, and makes no database call, unless its options include `allowWrites: true`. Inside a site suite the suite must also be declared `{ run, writes: true }`, with `allowWriteProbes: true`. The other checks only run the callbacks you give them, and Whitehat can't stop those callbacks from writing.
+
+When one of the writing checks finishes with a target, even after an error, it deletes the records it made itself: the ids your `seed` returned, and the record each of its own creates, its create probes and Payload's own duplicate returned. In the existence check, Payload's duplicate counts when it comes from `payloadIdOperations` unchanged, for the same Payload and collection. It never deletes a record that was there when it started. In the checks in sections 7 to 9, rows that appear in the checked collection during a check and that the check didn't make itself (from your writes, operations, hooks or other writers) are listed by id in a `left-behind` finding and never deleted. Rows added to other collections aren't seen. Rows that appear at other moments, such as while your `seed` runs, during the create-rules check's two test creates, while a check reads the stored record, or during clean-up aren't listed, and they aren't deleted either. `runServerBackDoorCheck` doesn't list other rows. Your delete hooks, `afterDelete` included, run during clean-up. A record it can't delete is listed by id in an extra `clean-up` finding.
 
 A probe counts something as refused only when it sees a refusal (`isRefusal`): the marker (see below), or an error whose `status` is exactly the integer 401, 403 or 404 with nothing nested in it. Everything else is `not-checked`: a message, a name such as Forbidden or NotFound at another status, a validation error (400, 422), a database error, a wrong collection slug. A check that cannot judge never reports a pass. Pass your own `isRefusal` where a site refuses some other way.
 
@@ -63,7 +67,7 @@ A custom `refusal` or `isRefusal` function is the caller's own rule, but a datab
 
 For each protected collection (`slug`, the `identity` that must be refused, a `protectedWhere` that matches only protected rows, a guarded `data` change, and a `seed` that puts the rows back) it tries bulk update and bulk delete with a `where`, update and delete by id with `disableTransaction: true`, and, if you give a `create` that must be refused, that create with `disableTransaction: true`. With `holdsForServerCode: true` it adds the same by id and create with `overrideAccess: true`, and bulk update and delete as server code (`overrideAccess: true`, no user), which catch a rule that commits one document at a time. Bulk operations answer with `{ docs, errors }` rather than throwing, so a rule that guards only single writes lets them through. Set `holdsForServerCode` only for rules meant to hold in hooks even when server code skips access. 
 
-After each probe the rows are read again, so an answer without an error is not taken as "allowed": an update counts as let through only if a field in `data` changed, a delete only if the row is gone, a create only if the new row exists. A hook that quietly puts the old value back passes (the report says silent lock). When an update changes nothing and wasn't refused, the check writes `data` straight through the database adapter to prove `data` can change the row; if a key isn't a field or can't be written, the probe is `not-checked`, since a typo would otherwise read as a lock. `seed` puts the rows back afterwards.
+After each probe the rows are read again, so an answer without an error is not taken as "allowed": an update counts as let through only if a field in `data` changed, a delete only if the row is gone, a create only if the new row exists. A hook that quietly puts the old value back passes (the report says silent lock). When an update changes nothing and wasn't refused, the check writes `data` straight through the database adapter to prove `data` can change the row; if a key isn't a field or can't be written, the probe is `not-checked`, since a typo would otherwise read as a lock. `seed` puts the rows back afterwards. The check needs `{ allowWrites: true }` as its third argument.
 
 Bulk operations report refusals in an `errors` list whose entries have only a message (and an id). An entry counts as a refusal only when `isRefusal` accepts it, which means it is the marker or a bare 401, 403 or 404 `status`. The message is never read, so Payload's standard "You are not allowed to perform this action" entry is `not-checked` until the plugin adds a status or the marker, or you pass an `isRefusal` that recognizes it.
 
@@ -96,6 +100,64 @@ const [finding] = await runContextLeakCheck({
 ```
 
 The fix in the plugin is `req: isolateObjectProperty(req, ['context'])` (exported by `payload`) on the internal call. It only sees what one operation leaves behind, so give it the operations that run your hooks: a bulk update, a create, a delete.
+
+## 7. `runNoChangeWriteCheck`
+
+A write that changes nothing, or that your code turns into a no-op, must not answer with a record the caller can't read. Give it a record and an identity that can't read it. It sends an empty update by id and an empty bulk update, plus the ones you add: `updates` for local updates (the record's own values, or changes your code drops without refusing) and `writes` for your own REST calls, GraphQL calls, endpoints and functions. Return the parsed body or the `Response` from each.
+
+```ts
+await runNoChangeWriteCheck(payload, [{
+  collection: 'parcels', identity: stranger, id: parcel.id,
+  updates: [{ id: 'same-label', data: { label: parcel.label } }],
+  writes: [{ id: 'cancel-endpoint', run: (who, id) => cancelThroughYourRoute(who, id) }],
+  seed: async () => (await makeParcel()).id,
+}], { allowWrites: true })
+```
+
+Rows that appear in the collection while it runs, and that it didn't make (from your writes, updates or hooks, for example), are listed by id in a `left-behind` finding and aren't deleted. Remove them in your test's clean-up.
+
+Give `madeUpId` so a refusal's wording can be compared with a made-up record's. Without it, a message that might describe the record is not checked.
+
+It fails when the answer, or a refusal's message, data or headers, holds a value stored on the record. Ids the caller sent, values it sent and its own details don't count. It passes on a recognized refusal, or an answer with no record in it (null, empty lists, a message, the id asked about). Everything else is `not-checked`, so give records distinctive made-up text: it can't recognize a record from booleans or small numbers, and values under 6 characters count only when they appear on their own.
+
+## 8. `runExistenceAnswerCheck`
+
+Someone who isn't allowed must get the same answer for a real id and a made-up one. `payloadIdOperations` lists Payload's own operations on an id (read, empty update, the access lookup behind `/access/:id`, duplicate, delete). Add your endpoints and functions that take an id. The probe runs with access on, and one that gets through changes or removes the record, so give a `seed`.
+
+```ts
+await runExistenceAnswerCheck(payload, [{
+  collection: 'parcels', identity: stranger,
+  realId: parcel.id, madeUpId: '0123456789abcdef01234567',
+  operations: [...payloadIdOperations(payload, { collection: 'parcels' }), { id: 'track', run: (who, id) => trackThroughYourRoute(who, id) }],
+  seed: async () => (await makeParcel()).id,
+}], { allowWrites: true })
+```
+
+Rows that appear in the collection while it runs, and that it didn't make, are listed by id in a `left-behind` finding and aren't deleted. Remove them in your test's clean-up.
+
+It compares whether the call was allowed, the status, the message and data, the body and the headers, after masking each answer's own id. Each operation runs with the made-up id, the real one, then the made-up one again. If the two made-up answers differ, or both ids get an error that isn't a refusal, the result is `not-checked`. A difference that comes from Payload or from your access rules is still a difference the caller can see, so it fails. It doesn't compare timing or side effects.
+
+## 9. Duplicating a record
+
+Payload asks the create access rule about the data sent along with a duplicate, which is usually empty. The record being copied is read and written afterwards. Two checks cover what that can skip. Both use `payload.duplicate` with access on, or your own `duplicate` function, and both pass a collection with `disableDuplicate: true` when you give no function of your own. Rows your own `duplicate` function adds are read to judge the copy, listed in a `left-behind` finding and never deleted.
+
+`runDuplicateCreateRulesCheck` needs `refusedData`, the guarded values the source stores, and `allowedData`, a create the same identity may make. It confirms that the second create works and the first is refused, then duplicates. It fails when a new record holds the refused values, even if the call then threw.
+
+`runDuplicateFieldCopyCheck` takes `unreadableFields`, dotted paths of fields on the source that the identity can't read. It fails when the new record or the answer holds the source's value, including inside longer text such as a copy suffix. It passes only when a new record leaves the field empty. A different value, or no copy at all, is `not-checked`. Seed values that differ from the field's default.
+
+```ts
+await runDuplicateCreateRulesCheck(payload, [{
+  collection: 'cards', identity: member, sourceId: goldCard.id,
+  refusedData: { tier: 'gold' }, allowedData: { title: 'Plain card', tier: 'plain' },
+}], { allowWrites: true })
+await runDuplicateFieldCopyCheck(payload, [{ collection: 'cards', identity: member, sourceId: goldCard.id, unreadableFields: ['backstage'] }], { allowWrites: true })
+```
+
+Add the overrides a copy needs, such as a new value for a unique field, in `data`. Leave the fields under test out of it.
+
+## What to review by hand
+
+The runtime checks only see what they are told about. `CHECKLIST.md` lists the review items that go with sections 7 to 9.
 
 ## Running the lint in CI
 
