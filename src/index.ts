@@ -10,6 +10,7 @@ export { formatReport } from './report.js'
 export { forgedCredentials, runCredentialCheck, type CredentialTarget, type Forgery, type TargetResponse } from './credentials.js'
 export { checkAdminExposure, checkClientSecrets, checkCookies, checkCors, checkGraphql, checkHeaders, checkOpenRedirects, checkUploads, scanUserContent, CONTENT_PATTERNS, SECRET_PATTERNS, type Answer, type Ask } from './checks.js'
 export { HOST_ANSWERS, TRANSACTIONS_REQUIRED, isDatabaseError, isRefusal, isTransactionError, isValidationError, runHostRuleCheck, runResponseDifferenceProbe, runContextLeakCheck, runServerBackDoorCheck, runTransactionCheck, type DifferenceOperation, type GoAheadName, type HostAnswer, type HostAnswerName, type HostRuleOption, type ProtectedCollection } from './review.js'
+export { payloadIdOperations, runDuplicateCreateRulesCheck, runDuplicateFieldCopyCheck, runExistenceAnswerCheck, runNoChangeWriteCheck, type DuplicateCreateRulesTarget, type DuplicateFieldCopyTarget, type DuplicateTarget, type ExistenceTarget, type IdOperation, type NoChangeWriteTarget } from './records.js'
 export { lintDirectory, lintSource, stripComments } from './lint.js'
 export { fingerprint, recordFindings, retest, runSuite, whitehat, type Suite, type WhitehatOptions, type WriteSuite } from './alerts.js'
 

@@ -2,6 +2,63 @@
 
 Newest first.
 
+## 2026-11-28 (K891, only the rows a check made itself are deleted)
+
+| Promise | Tests |
+| --- | --- |
+| The record Payload's own duplicate returns is deleted, in the existence check and in a duplicate check, also when the ids can't be listed afterwards; a row a hook made beside it is listed and kept | `test/records.test.ts` "only the rows the check made itself are deleted", "rows added while a check runs" (B1) |
+| Rows from a wrapped or hand-built operation, from hooks during Whitehat's own operations, reads and updates, and from your own `duplicate` function are listed by id and kept | the same, "only the rows the check made itself are deleted" |
+| A run with rows a hook added during a check's read or update resolves nothing by absence | `test/writeGate.test.ts` "a run with a check that couldn’t run" |
+| Ids that can't be listed around a read, an update or an operation give not-checked | `test/records.test.ts` "rows added while a check runs" |
+| A suite's `writes: false` is accepted and behaves like unset | `test/writeGate.test.ts` "the plugin options about writing" |
+
+- On the source before this change, 26 tests in the two changed files fail: 19 new ones and 7 earlier ones updated here. Two new ones pass on both, because they cover behaviour that stays: the existence check still deletes its own copy when the ids can't be listed afterwards, and a listing that fails before the read runs no operation.
+- Gaps skipped: two writers at the same moment (a hook's row stands in for another writer's), SQL adapters, other Payload versions, the retest endpoint in a real admin.
+
+## 2026-11-28 (K891, alerts after a partial run, and rows made during a check)
+
+This closes the two open gaps in the entry below it.
+
+| Promise | Tests |
+| --- | --- |
+| A run with any not-checked finding resolves nothing by absence: a suite run undeclared or with `allowWrites` off, retest and its endpoint, one refused target among several, a mixed suite, and recording directly (A1 to A5) | `test/writeGate.test.ts` "a run with a check that couldn’t run", `test/alerts.test.ts` "resolving by absence needs every finding judged" |
+| A full run of passes and fails still resolves what it no longer reports, and a pass still resolves its own alert in a partial run (A6, A7); `swept` says which happened | `test/alerts.test.ts` |
+| A refused field-copy check reports at the same paths as a run, and a target with no fields still gets a finding (X3) | `test/writeGate.test.ts` |
+| Whitehat's own duplicate is deleted (B1). Rows from a caller's operations or writes are listed by id and left in place (B2, B3), and nothing is listed without them (B4) | `test/records.test.ts` "rows added while a check runs" |
+| Ids that can't be listed around an operation give not-checked, and the operation doesn't run if the first listing fails | the same |
+| A target that can't be listed stops only itself (X1); a row still there after a delete is reported (X2) | the same |
+
+- On the source before this change, 13 of the new tests fail. A6, A7, B4, X1, X2 and the refused field-copy target with no fields pass on both. A1 to A5 fail there with the `swept` expectations removed. The id-listing and `swept` tests cover behaviour that is new here.
+- Left open: a suite that catches a check's error and returns fewer findings, or a target removed from a suite's setup, still looks like a full run. The README tells suites to return every finding.
+- Gaps skipped: SQL adapters, other Payload versions, the retest endpoint in a real admin.
+
+## 2026-11-28 (K891, writes need an explicit yes)
+
+| Promise | Tests |
+| --- | --- |
+| Each of the five write checks refuses anything but `allowWrites: true`, with no seed, no database call and no changed row, and still fails a vulnerable fixture with it | `test/writeGate.test.ts` "writes need an explicit yes" |
+| A suite that doesn't declare writes can't write through Whitehat's write checks; a declared one can; the refusal ends with the suite | `test/writeGate.test.ts` "inside a site suite" |
+| `allowWriteProbes` and `writes` accept only real yes or no values | `test/writeGate.test.ts` "the plugin options about writing" |
+| Clean-up deletes what a check created, keeps what was there before, runs after a throw, reports leftovers by id only, and a collection that can't be listed gets no writes | `test/records.test.ts` "clean-up", `test/review.test.ts` section 3 |
+| A message or refusal that may describe the record isn't passed | `test/records.test.ts` "7. a message or refusal" |
+| Trashed records are read with trash on; the create-rules check seeds once | `test/records.test.ts` |
+| The README's automated count and the write-check examples match | `test/docs.test.ts` |
+
+- On the source before this change, 38 of the 48 new tests fail. The other 10 are controls that hold on both: the five vulnerable fixtures, a declared suite running, a call outside a suite, the accepted option values, Payload's own refusal, and a stranger on a trashed record.
+- Gap, closed in the next entry: a refused suite leaves its open alerts as they are.
+- Gap, open: records made by a caller's own `writes` or `operations`, or by a duplicate in the existence check, aren't tracked or deleted. The docs say so.
+- Gaps skipped: SQL adapters, drafts, localized and upload collections.
+
+## 2026-11-27 (K891, record checks)
+
+Suite: 151 plus 35 new tests (186, `npx vitest run`), in `test/records.test.ts`.
+
+- Covered, no-change writes: fails on an update rule wider than the read rule (empty, bulk and same-value updates) and on own writes that put record values in a JSON or text response, a header or a refusal's data; reports never print the values. Passes on refusals and answers with no record. Not-checked for unplaceable content, no return value, non-plain data, server and unknown errors, a readable or missing record and no targets.
+- Covered, existence answers: fails on a difference in error, message, data, status or header. Passes alike refusals and answers that echo only their own id, and Payload's read and delete behind a query rule. Not-checked for changing answers, unknown and database errors, non-plain data, ids or identities that don't fit, no operations or targets, and a record an earlier operation removed with no seed.
+- The access lookup in `payloadIdOperations` is only asserted to run and be compared.
+- Covered, duplicating: both checks fail on the unguarded setup and pass on a guarded one or with duplication off; a copy written before a throw still fails; a copy function's answer is read too. Each setup that can't prove anything is not-checked.
+- Gaps skipped: SQL adapters, real route handlers, localized, upload, draft and trash collections, text ids at runtime, and the database-error path of the no-change check (an unknown error, covered).
+
 ## 2026-11-27 (K891, lint fixes)
 
 Suite: 134 plus 17 new tests (151, `npx vitest run`).

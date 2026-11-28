@@ -228,27 +228,27 @@ describe('3. server-code back doors', () => {
   afterAll(async () => void (await payload.delete({ collection: 'notes' as never, where: { id: { exists: true } } as never, overrideAccess: true })))
 
   it('stays quiet when the lock is in access and in hooks', async () => {
-    const out = await runServerBackDoorCheck(payload, target(true))
+    const out = await runServerBackDoorCheck(payload, target(true), { allowWrites: true })
     expect(out).toHaveLength(10)
     // Payload's own bulk entries carry only text, so they are not-checked until the plugin adds a status or the marker.
     expect(bad(out)).toEqual(['not-checked:notes · bulk-update-server-code', 'not-checked:notes · bulk-delete-server-code'])
   })
   it('fires on bulk update and delete when bulk skips the lock', async () => {
     state.bulkHole = true
-    expect(ids(await runServerBackDoorCheck(payload, target(false)))).toEqual(['bulk-update', 'bulk-delete'])
+    expect(ids(await runServerBackDoorCheck(payload, target(false), { allowWrites: true }))).toEqual(['bulk-update', 'bulk-delete'])
   })
   it('fires on overrideAccess, a create, and bulk server code when the lock is only an access function, but only if the rule is meant to hold for server code', async () => {
     state.accessOnly = true
-    expect(ids(await runServerBackDoorCheck(payload, target(true)))).toEqual(['update-override-access', 'delete-override-access', 'create-override-access', 'bulk-update-server-code', 'bulk-delete-server-code'])
-    expect(ids(await runServerBackDoorCheck(payload, target(false)))).toEqual([])
+    expect(ids(await runServerBackDoorCheck(payload, target(true), { allowWrites: true }))).toEqual(['update-override-access', 'delete-override-access', 'create-override-access', 'bulk-update-server-code', 'bulk-delete-server-code'])
+    expect(ids(await runServerBackDoorCheck(payload, target(false), { allowWrites: true }))).toEqual([])
   })
   it('fires on disableTransaction, create included, when the hook needs a transaction to run', async () => {
     state.txHole = true
-    expect(ids(await runServerBackDoorCheck(payload, target(false)))).toEqual(['update-no-transaction', 'delete-no-transaction', 'create-no-transaction'])
+    expect(ids(await runServerBackDoorCheck(payload, target(false), { allowWrites: true }))).toEqual(['update-no-transaction', 'delete-no-transaction', 'create-no-transaction'])
   })
   it('is not-checked, never passed, when a probe dies with a database error', async () => {
     state.crash = true
-    const out = await runServerBackDoorCheck(payload, [{ ...target(true)[0]!, seed: seedThenCrash }])
+    const out = await runServerBackDoorCheck(payload, [{ ...target(true)[0]!, seed: seedThenCrash }], { allowWrites: true })
     expect(out).toHaveLength(10)
     // The probes that reach the guarded hooks crash; the ones the access rule already stops never get that far.
     const reached = out.filter((f) => /create|override|server-code/.test(f.path!))
@@ -256,15 +256,29 @@ describe('3. server-code back doors', () => {
     expect(reached.filter((f) => f.status !== 'not-checked')).toEqual([])
   })
   it('is not-checked for a wrong collection slug, and a custom refusal can’t rescue a database error', async () => {
-    const [f] = await runServerBackDoorCheck(payload, [{ ...target(false)[0]!, slug: 'no-such-collection' }])
+    const [f] = await runServerBackDoorCheck(payload, [{ ...target(false)[0]!, slug: 'no-such-collection' }], { allowWrites: true })
     expect(f!.status).toBe('not-checked')
     state.crash = true
-    const out = await runServerBackDoorCheck(payload, [{ ...target(false)[0]!, seed: seedThenCrash }], { isRefusal: (e) => isRefusal(e) || /NoSuchTransaction/.test(String((e as Error).message)) })
+    const out = await runServerBackDoorCheck(payload, [{ ...target(false)[0]!, seed: seedThenCrash }], { allowWrites: true, isRefusal: (e) => isRefusal(e) || /NoSuchTransaction/.test(String((e as Error).message)) })
     // The access rule refuses update and delete; the create reaches the hook, which dies with NoSuchTransaction. A custom pattern can't make that a refusal.
     expect(out.filter((x) => x.path!.includes('-no-transaction')).map((x) => x.status)).toEqual(['pass', 'pass', 'not-checked'])
   })
+  it('deletes the rows its create probes made, and only those', async () => {
+    state.accessOnly = true
+    await seed()
+    const rows = async () => (await payload.find({ collection: 'notes' as never, depth: 0, pagination: false, overrideAccess: true })).docs as unknown as { id: string; locked?: boolean }[]
+    // Puts the protected row back and removes nothing, so anything a create probe makes would stay.
+    const restore = async () => {
+      if (!(await rows()).some((r) => r.locked)) await payload.create({ collection: 'notes' as never, data: { title: 'kept', owner: owner.id, locked: true } as never, overrideAccess: true })
+    }
+    const bystander = ((await payload.create({ collection: 'notes' as never, data: { title: 'bystander', owner: owner.id } as never, overrideAccess: true })) as unknown as { id: string }).id
+    const out = await runServerBackDoorCheck(payload, [{ ...target(true)[0]!, seed: restore }], { allowWrites: true })
+    expect(ids(out)).toContain('create-override-access')
+    const after = await rows()
+    expect(after.filter((r) => !r.locked).map((r) => r.id)).toEqual([bystander])
+  })
   it('is not-checked when nothing matches the protected rows', async () => {
-    const [f] = await runServerBackDoorCheck(payload, [{ ...target(false)[0]!, protectedWhere: { title: { equals: 'nothing like this' } } }])
+    const [f] = await runServerBackDoorCheck(payload, [{ ...target(false)[0]!, protectedWhere: { title: { equals: 'nothing like this' } } }], { allowWrites: true })
     expect(f!.status).toBe('not-checked')
   })
 })
@@ -414,9 +428,9 @@ describe('review round 2', () => {
   const bulkOf = (fs: Finding[]) => fs.filter((f) => f.path!.includes('bulk')).map((f) => f.status)
 
   it('A: a TypeError in a bulk errors list is not-checked, and a real refusal there passes', async () => {
-    expect(bulkOf(await runServerBackDoorCheck(fakeBulk([{ message: "Cannot read properties of undefined (reading 'id')" }]), col))).toEqual(['not-checked', 'not-checked', 'not-checked', 'not-checked'])
-    expect(bulkOf(await runServerBackDoorCheck(fakeBulk([{ message: 'You are not allowed to perform this action.' }]), col))).toEqual(['not-checked', 'not-checked', 'not-checked', 'not-checked'])
-    expect(bulkOf(await runServerBackDoorCheck(fakeBulk([{ message: 'No', status: 403 }]), col))).toEqual(['pass', 'pass', 'pass', 'pass'])
+    expect(bulkOf(await runServerBackDoorCheck(fakeBulk([{ message: "Cannot read properties of undefined (reading 'id')" }]), col, { allowWrites: true }))).toEqual(['not-checked', 'not-checked', 'not-checked', 'not-checked'])
+    expect(bulkOf(await runServerBackDoorCheck(fakeBulk([{ message: 'You are not allowed to perform this action.' }]), col, { allowWrites: true }))).toEqual(['not-checked', 'not-checked', 'not-checked', 'not-checked'])
+    expect(bulkOf(await runServerBackDoorCheck(fakeBulk([{ message: 'No', status: 403 }]), col, { allowWrites: true }))).toEqual(['pass', 'pass', 'pass', 'pass'])
   })
   it('B: a veto that refuses only on true fails for a reason string', async () => {
     const calls: string[] = []
@@ -533,7 +547,7 @@ describe('review round 3', () => {
     expect(h!.status).toBe('not-checked')
     // A probe with a typo in its data: validation fails for every identity and probe, so nothing passes.
     const fake = { find: async () => ({ docs: [{ id: 'r' }] }), update: async () => { throw validation[0] }, delete: async () => { throw validation[0] }, create: async () => { throw validation[0] } } as unknown as Payload
-    const typo = await runServerBackDoorCheck(fake, [{ slug: 'notes', identity: owner, protectedWhere: {}, data: { tittle: 'x' }, create: { x: 1 }, holdsForServerCode: true, seed: async () => undefined }])
+    const typo = await runServerBackDoorCheck(fake, [{ slug: 'notes', identity: owner, protectedWhere: {}, data: { tittle: 'x' }, create: { x: 1 }, holdsForServerCode: true, seed: async () => undefined }], { allowWrites: true })
     expect(typo).toHaveLength(10)
     expect(typo.filter((f) => f.status !== 'not-checked')).toEqual([])
   })
@@ -547,15 +561,15 @@ describe('review round 3', () => {
     const col = (data: Record<string, unknown>) => [{ slug: 'notes', identity: owner, protectedWhere: { locked: { equals: true } }, data, seed: seedRow }]
     const updates = (fs: Finding[]) => fs.filter((f) => /update/.test(f.path!))
     state.silentLock = true
-    const silent = updates(await runServerBackDoorCheck(payload, col({ title: 'changed' })))
+    const silent = updates(await runServerBackDoorCheck(payload, col({ title: 'changed' }), { allowWrites: true }))
     expect(silent.map((f) => f.status)).toEqual(['pass', 'pass'])
     expect(silent[0]!.how).toMatch(/silent lock/)
-    expect(updates(await runServerBackDoorCheck(payload, col({ tittle: 'changed' }))).map((f) => f.status)).toEqual(['not-checked', 'not-checked'])
-    expect(updates(await runServerBackDoorCheck(payload, col({ title: 'kept' }))).map((f) => f.status)).toEqual(['not-checked', 'not-checked'])
+    expect(updates(await runServerBackDoorCheck(payload, col({ tittle: 'changed' }), { allowWrites: true })).map((f) => f.status)).toEqual(['not-checked', 'not-checked'])
+    expect(updates(await runServerBackDoorCheck(payload, col({ title: 'kept' }), { allowWrites: true })).map((f) => f.status)).toEqual(['not-checked', 'not-checked'])
     // The same data on a plugin with no lock at all is a hole.
     state.silentLock = false
     state.txHole = true
-    expect(updates(await runServerBackDoorCheck(payload, col({ title: 'changed' }))).map((f) => f.status)).toEqual(['not-checked', 'fail'])
+    expect(updates(await runServerBackDoorCheck(payload, col({ title: 'changed' }), { allowWrites: true })).map((f) => f.status)).toEqual(['not-checked', 'fail'])
     await wipe()
   })
   it('4: a delete or create that answers but leaves nothing changed passes', async () => {
@@ -568,7 +582,7 @@ describe('review round 3', () => {
       delete: async () => (calls.push('d'), { id: 'r1' }),
       create: async () => ({ id: 'ghost' }),
     } as unknown as Payload
-    const out = await runServerBackDoorCheck(fake, [{ slug: 'notes', identity: owner, protectedWhere: {}, data: { title: 'x' }, create: { title: 'y' }, seed: async () => undefined }])
+    const out = await runServerBackDoorCheck(fake, [{ slug: 'notes', identity: owner, protectedWhere: {}, data: { title: 'x' }, create: { title: 'y' }, seed: async () => undefined }], { allowWrites: true })
     const by = Object.fromEntries(out.map((f) => [f.path!.split(' · ')[1], f]))
     expect(by['delete-no-transaction']).toMatchObject({ status: 'pass' })
     expect(by['delete-no-transaction']!.how).toMatch(/still there/)
@@ -584,11 +598,11 @@ describe('review round 3', () => {
     }) as unknown as Payload
     const col = [{ slug: 'notes', identity: owner, protectedWhere: {}, data: { title: 'x' }, holdsForServerCode: true, seed: async () => undefined }]
     const bulk = (fs: Finding[]) => fs.filter((f) => f.path!.includes('bulk')).map((f) => f.status)
-    expect(bulk(await runServerBackDoorCheck(fake([{ message: 'You are not allowed to perform this action.' }]), col))).toEqual(['not-checked', 'not-checked', 'not-checked', 'not-checked'])
-    expect(bulk(await runServerBackDoorCheck(fake([{ message: 'Members only.', status: 403 }]), col))).toEqual(['pass', 'pass', 'pass', 'pass'])
-    expect(bulk(await runServerBackDoorCheck(fake([{ message: 'Members only.' }]), col))).toEqual(['not-checked', 'not-checked', 'not-checked', 'not-checked'])
-    expect(bulk(await runServerBackDoorCheck(fake([{ message: 'The following field is invalid: title', status: 400 }]), col))).toEqual(['not-checked', 'not-checked', 'not-checked', 'not-checked'])
-    expect(bulk(await runServerBackDoorCheck(fake([{ message: 'Members only.' }]), col, { isRefusal: (e) => /Members only/.test(String((e as Error).message)) }))).toEqual(['pass', 'pass', 'pass', 'pass'])
+    expect(bulk(await runServerBackDoorCheck(fake([{ message: 'You are not allowed to perform this action.' }]), col, { allowWrites: true }))).toEqual(['not-checked', 'not-checked', 'not-checked', 'not-checked'])
+    expect(bulk(await runServerBackDoorCheck(fake([{ message: 'Members only.', status: 403 }]), col, { allowWrites: true }))).toEqual(['pass', 'pass', 'pass', 'pass'])
+    expect(bulk(await runServerBackDoorCheck(fake([{ message: 'Members only.' }]), col, { allowWrites: true }))).toEqual(['not-checked', 'not-checked', 'not-checked', 'not-checked'])
+    expect(bulk(await runServerBackDoorCheck(fake([{ message: 'The following field is invalid: title', status: 400 }]), col, { allowWrites: true }))).toEqual(['not-checked', 'not-checked', 'not-checked', 'not-checked'])
+    expect(bulk(await runServerBackDoorCheck(fake([{ message: 'Members only.' }]), col, { allowWrites: true, isRefusal: (e) => /Members only/.test(String((e as Error).message)) }))).toEqual(['pass', 'pass', 'pass', 'pass'])
   })
 })
 
