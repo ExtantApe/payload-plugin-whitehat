@@ -31,7 +31,11 @@ Run it against a throwaway or test database. Never point write probes at a live 
 
 **On its own:** the checks are plain functions that take your site's read and write functions, so they run with no other plugin. The `whitehat` plugin adds the alerts collection and needs your `access`.
 
+**Needs:** Payload `^3.80.0` as a peer dependency, with `@payloadcms/ui` `^3.80.0`, Next.js `>=15` and React `^19.0.0` optional. No other EXTANT APE plugin is required.
+
 **Works with:** nothing is wired to another plugin. It tests whatever access rules the site has, including ones other plugins add. Hats' design plans a Whitehat canary for it: an admin wearing Member must not read admin-only records.
+
+**Color Theory:** no direct link. Its one admin control, the retest button, uses Payload's button styles and `--theme-*` colors, so it follows Color Theory's admin colors when its `applyToAdmin` option is on.
 
 **Family:** It's part of the **Defense** family (a working draft): plugins designed to sit together to find and stop abuse. The other member, Guardrails (rate limits), isn't built yet.
 
