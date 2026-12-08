@@ -2,14 +2,14 @@
 
 Runtime checks and a small source lint for classes of bug that matter in Payload plugins. They are plain functions a plugin repo runs in its own Vitest suite or CI against a Payload instance. Like the rest of Whitehat they report and never fix, and findings carry a severity. The probes do write: they try to create, change and delete rows in the collections you name, and an update or delete that gets through isn't undone, so run them on a throwaway database with made-up users and records (the in-memory MongoDB the plugin's own tests use is the usual choice) and give them a `seed`.
 
-`runServerBackDoorCheck` and the checks in sections 7 to 9 write by themselves. Each one refuses to run, and makes no database call, unless its options include `allowWrites: true`. Inside a site suite the suite must also be declared `{ run, writes: true }`, with `allowWriteProbes: true`. The other checks only run the callbacks you give them, and Whitehat can't stop those callbacks from writing.
+`runServerBackDoorCheck` and the checks in sections 7 to 10 write by themselves. Each one refuses to run, and makes no database call, unless its options include `allowWrites: true`. Inside a site suite the suite must also be declared `{ run, writes: true }`, with `allowWriteProbes: true`. The other checks only run the callbacks you give them, and Whitehat can't stop those callbacks from writing.
 
 When one of the writing checks finishes with a target, even after an error, it deletes the records it made itself: the ids your `seed` returned, and the record each of its own creates, its create probes and Payload's own duplicate returned. In the existence check, Payload's duplicate counts when it comes from `payloadIdOperations` unchanged, for the same Payload and collection. It never deletes a record that was there when it started. In the checks in sections 7 to 9, rows that appear in the checked collection during a check and that the check didn't make itself (from your writes, operations, hooks or other writers) are listed by id in a `left-behind` finding and never deleted. Rows added to other collections aren't seen. Rows that appear at other moments, such as while your `seed` runs, during the create-rules check's two test creates, while a check reads the stored record, or during clean-up aren't listed, and they aren't deleted either. `runServerBackDoorCheck` doesn't list other rows. Your delete hooks, `afterDelete` included, run during clean-up. A record it can't delete is listed by id in an extra `clean-up` finding.
 
 A probe counts something as refused only when it sees a refusal (`isRefusal`): the marker (see below), or an error whose `status` is exactly the integer 401, 403 or 404 with nothing nested in it. Everything else is `not-checked`: a message, a name such as Forbidden or NotFound at another status, a validation error (400, 422), a database error, a wrong collection slug. A check that cannot judge never reports a pass. Pass your own `isRefusal` where a site refuses some other way.
 
 ```ts
-import { runContextLeakCheck, runHostRuleCheck, runResponseDifferenceProbe, runServerBackDoorCheck, runTransactionCheck, lintDirectory, formatReport } from '@extantape/payload-plugin-whitehat'
+import { runContextLeakCheck, runHostRuleCheck, runResponseDifferenceProbe, runServerBackDoorCheck, runTransactionCheck, runUrlSchemeCheck, lintDirectory, formatReport } from '@extantape/payload-plugin-whitehat'
 ```
 
 Turn findings into a test failure with `expect(findings.filter((f) => f.status !== 'pass')).toEqual([])`, and print `formatReport(findings)` to see them. `not-checked` should fail the suite too: a probe that couldn't run proves nothing.
@@ -81,7 +81,28 @@ For a veto hook, set `kind: 'veto'`. The rule is different: `attempt` is somethi
 
 A heuristic read of source text (never an edit) of every source file, helpers included. It flags a host hook's answer used as a truth value instead of `=== true`, a paginated `payload.find` passing `req`, without `pagination: false`, as the first query of its function, and a local API call that passes both `context` and the shared `req` (`context-on-shared-req`). A `req` made with `isolateObjectProperty(req, ['context'])`, in the call or assigned to `req` earlier in the file, is skipped. A find that follows another query in the same function is skipped.
 
-A run that reads no source files is `not-checked`. Each hit names `file:line`. Limits: it can't see whether a transaction is open or what calls the function, it doesn't follow calls into other functions, and it misses a host hook held under another name. A hit says look here; a clean run isn't proof.
+`context-on-shared-req` also covers two more shapes of the same mistake (K892, 2026-12-08):
+
+- **A nested write in a hook that hands on the hook's own `req`.** In a plugin that writes context flags anywhere in the folder, a `payload.create`, `update`, `delete`, `duplicate`, `updateGlobal` or `restoreVersion` inside a hook that passes `req`, `req: req` or `req: args.req` shares one `req.context` with the outer operation. Pass a child request instead: `req: isolateObjectProperty(req, ['context'])`, or a helper that makes one (`req: childReq(req)`, `...internalCall(req)`). A hook here is a function that takes `req` from a destructured argument (`async ({ doc, req }) => {...}`), callbacks inside it included. Reads, endpoints and helpers that take `req` as their own parameter, and functions that assign a new `req` first, are skipped to keep false hits down.
+- **A write to `req.context`.** `req.context.x = ...`, `req.context[key] = ...`, `req.context = {...}`, compound assignments and `Object.assign(req.context, ...)`. The same writes through a hook's `context` argument count too, since Payload hands hooks `req.context` itself (`async ({ doc, context }) => { context.flag = true }`), and so do writes through `context` taken from `req` (`const { context } = req`, `const context = req.context`). Any of these also counts as the plugin writing context flags, for the nested-write shape above. Making sure the object exists (`req.context ??= {}`) is skipped, and so is a `context` that comes from somewhere else.
+
+Some code shares `req.context` on purpose, such as a per-request queue that only the plugin's own hooks read. Say so in a comment at the end of the hit's own line, or on the line directly above when that line holds only the comment, and the hit is skipped:
+
+```ts
+// whitehat-allow context-on-shared-req: a per-request queue only our afterChange reads
+req.context[AFTER_COMMIT] = []
+```
+
+The comment must name the rule and give a reason. A comment that follows code on the line above belongs to that line, and the phrase inside a string doesn't count. It works for `context-on-shared-req` only; other rules use the allow list in the CI test below. `lintDirectory` lists the skipped hits in its pass finding, so they stay visible. `lintSource` drops them without saying so; use `lintDirectory` to see them.
+
+A run that reads no source files is `not-checked`. Each hit names `file:line`. A hit says look here; a clean run isn't proof. Limits:
+
+- It can't see whether a transaction is open or what calls the function, and it doesn't follow calls into other functions.
+- It misses a host hook held under another name.
+- It only knows `req` by that name. A hook that renames it (`({ req: request })`) or a helper that calls it something else isn't followed, and neither is a `context` destructured under another name.
+- Nested writes are found as `payload.create(...)` and the like. A Payload instance kept under another name (`const p = req.payload; p.update(...)`) isn't seen.
+- Only `args.req` and `hookArgs.req` count as a hook's own argument object. A hook whose argument has another name (`(a) => ... req: a.req`) isn't read as a hook.
+- Hooks written as a single expression without braces aren't read as hooks.
 
 To run it on every PR, use the test file in [Running the lint in CI](#running-the-lint-in-ci).
 
@@ -154,6 +175,38 @@ await runDuplicateFieldCopyCheck(payload, [{ collection: 'cards', identity: memb
 ```
 
 Add the overrides a copy needs, such as a new value for a unique field, in `data`. Leave the fields under test out of it.
+
+## 10. `runUrlSchemeCheck`
+
+A field that holds a link ends up in an `href` or a redirect, so it must not keep a value that runs script or sends the reader somewhere else. For each target collection the check finds text fields whose name or label holds url, href, link or website (inside groups and named tabs too), adds the dotted paths you list in `fields` (any type), and leaves out `ignoreFields`. Into each one it writes `UNSAFE_URL_CANARIES`: `javascript:alert(1)`, `data:text/html,x`, `vbscript:x`, `//evil.example`, ` java\tscript:x` (a leading space and a tab), `https://user:pw@example.com`, and variants of those in mixed case, with a control character in front, with a newline inside the scheme, and as protocol-relative links written with backslashes. It also writes `mailto:` and `tel:` links unless their scheme is in `allowSchemes`.
+
+Each value goes through the Local API as the identity with access on (create, update by id and a bulk update), through REST create, update and bulk update when you give `rest`, and through GraphQL create and update when you give `graphql`. After each write it reads the row from the database adapter (no hooks) and again as the identity.
+
+- **Fail:** the stored value, or what the identity reads back, is the canary unchanged, or something the plugin made of it that is still unsafe, such as `javascript:x` after the spaces were trimmed. This holds even when the write answered with an error.
+- **Pass:** the write was refused (a recognized refusal, or a validation error such as Payload's 400), or it went through and the field reads back empty, unchanged or as a safe link. A relative path (`/about`), a `#` link and a `?` link are safe.
+- **Not checked:** any other error. Before the canaries, a safe link (`https://example.com/whitehat-control`) must be stored through the same path; where it isn't, every canary on that path is not checked, since a field that refuses everything proves nothing.
+
+```ts
+await runUrlSchemeCheck(payload, [{
+  collection: 'links', identity: editor,
+  data: { title: 'Made-up link' }, // the rest of a valid row
+  fields: ['backupUrl'], ignoreFields: ['linkLabel'],
+}], {
+  allowWrites: true,
+  rest: (path, init, who) => handleEndpoints({ config: payload.config, request: new Request(`http://localhost${path}`, { ...init, headers: { ...init.headers, authorization: `JWT ${tokenFor(who)}` } }) }),
+  graphql: false, // this site has no GraphQL route
+})
+```
+
+**Schemes.** `allowSchemes` defaults to `['http', 'https']`. A field that is meant to take `mailto:` or `tel:` links passes them explicitly, `allowSchemes: ['http', 'https', 'mailto', 'tel']`, and then those two canaries aren't written. Whether the menu plugin's link fields take them is still to be decided, so it hasn't been set for any plugin yet. `javascript`, `vbscript`, `data`, `file` and `blob` are a config error, and so is a list without `http` or `https`. A user name or password before the host is unsafe whatever the scheme.
+
+**REST and GraphQL.** Leave `rest` or `graphql` out and that path is reported not checked, once per collection. Pass `false` to leave it out on purpose. GraphQL is skipped without a finding when the site or the collection has it turned off. `rest` gets a path starting with the API route (`/api/links?depth=0`) and returns the `Response`; add the identity's credentials there. `graphql` gets a mutation document and returns its result (`{ data, errors }`).
+
+**Bulk errors.** A bulk update's error entries carry only a message, so an entry counts as refused when `isRefusal` accepts it or when it carries Payload's own validation text ("The following field is invalid").
+
+**Fields it can't probe.** A link-like field inside an array or a block, a text field with `hasMany`, and a localized field (or one inside a localized group or tab) are each reported not checked, by path, so you can review them by hand. The check writes and reads one locale only, so a localized field could keep a canary in another locale without it seeing. It also can't see a page that builds the link from other fields.
+
+**Clean-up.** Each update probe makes its own row to update, as server code with `data`. Those rows and the row each create answered with are deleted when the collection is done, even after an error, and nothing else is. Any other row that appears in the collection while a create or an update runs (a copy or a revision a hook made) is judged like the written row, so a copy that keeps the canary fails, then listed by id in a `left-behind` finding and left in place for you to remove. Rows that were there when it started are never touched.
 
 ## What to review by hand
 

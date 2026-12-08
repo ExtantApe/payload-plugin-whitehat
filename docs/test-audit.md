@@ -2,6 +2,36 @@
 
 Newest first.
 
+## 2026-12-08 (K892, unsafe link schemes and more of context-on-shared-req)
+
+| Promise | Tests |
+| --- | --- |
+| `urlProblem` flags every canary with the default schemes, leaves safe links alone, lets an allowed scheme through, and never allows a user name before the host | `test/urls.test.ts` "flags every canary", "lets an allowed scheme through" |
+| Without `allowWrites` the check writes nothing; a scripting scheme, a list without http or https, or a scheme that isn't lowercase is a config error | the same, "refuses to run", "throws a config error" |
+| A plugin that stores anything fails every canary on every path (Local create, update and bulk update; REST create, update and bulk update; GraphQL create and update), for a top-level field and one inside a group | the same, "a plugin that stores anything" |
+| A validation refusal passes on all 8 paths; a quiet null passes | the same, "refuses unsafe links", "quietly stores null" |
+| A check for `javascript:` only, and a trim that leaves `javascript:x`, fail with what was stored; a value hidden in storage but handed back on read fails as read back | the same, "only looks for", "changes but leaves unsafe", "handed back on read" |
+| `allowSchemes` drops the mailto: and tel: canaries and nothing else | the same, "allowSchemes stops planting" |
+| A path where a safe control link can't be stored is not checked, never a pass; REST and GraphQL without a function are not checked, and say nothing when left out with `false` | the same, "can’t be stored", "reports REST and GraphQL as not checked" |
+| Link fields are found by name and label, inside groups; named fields of any type are probed; a field name with a typo, a collection without link fields and a missing collection are not checked | the same, "finds link fields", "no link fields" |
+| Every run deletes the rows it made (the row count is the same before and after each run) | every run in `test/urls.test.ts`, through its `run` helper |
+| The lint flags a nested write in a hook that passes the hook's `req` when the plugin writes context flags, in a callback inside the hook, through `args.req`, and across files | `test/lint.test.ts` "flags a nested write", "a context write in one file" |
+| It stays quiet for a plugin with no context writes, reads, child requests (`childReq(req)`, `...internalCall(req)`, `isolateObjectProperty`), endpoints, helpers, a new `req` and a `ctx.req` | the same, "stays quiet when the plugin writes no context flags" |
+| It flags each way of writing `req.context`, and skips reads, comparisons and making sure the object exists | the same, "flags each way", "stays quiet for reads" |
+| A `whitehat-allow context-on-shared-req: <why>` comment skips only that rule, needs a reason and must sit on the line or the one above; `lintDirectory` lists skipped hits | the same, "a whitehat-allow comment", "lintDirectory says how many" |
+
+| Review fixes: the mixed-case, control-character, newline and backslash canaries fail a filter that strips whitespace and refuses only lowercase schemes and two forward slashes | `test/urls.test.ts` "refuses only lowercase schemes" |
+| Only each update's own row and the row a create answered with are deleted; other rows that appear during a create or an update are judged, listed as left-behind and left in place | the same, "rows a hook makes during a write" |
+| Named tabs are followed; link-like fields in arrays, blocks, many-valued and localized fields (a localized group too), found or named in `fields`, are not checked | the same, "follows named tabs" |
+| Writes through a hook's `context` argument or `context` taken from `req` are flagged and turn rule 3b on; other `context` names stay quiet | `test/lint.test.ts` "a hook’s context argument", "a context that isn’t the request’s" |
+| The skip comment counts only on the hit's own line or a comment-only line above, and never inside a string | the same, "counts only on the hit’s own line" |
+| A long run of spaces after `req.context` finishes fast; a `req` reassigned far above, outside any function with `req`, doesn't hide a hit | the same, "finishes fast", "reassigned far above" |
+
+- Review fixes: each of the 8 new tests fails on the code before the fix (the old regex took about 3.7 seconds on 50,000 spaces).
+- On the previous source the new URL tests fail (the function doesn't exist), and 5 of the 7 new lint tests fail; the other 2 check that nothing new is flagged, which holds on both.
+- False hits: the lint ran over copies of 41 plugins' `src` taken from each repo's `origin/main` into a temporary folder. It added 12 hits to the 17 the earlier lint already gave. Two look like real places to fix: printify `prices.ts:164` and roadmap `collections.ts:187` (a nested write in a hook passing the hook's `req`, in plugins that set skip flags). Seven share `req.context` on purpose and want a `whitehat-allow` comment: audit-trail `index.ts:291`, sample-kits `internal.ts:151`, organizations `organizations.ts:338` (per-request state kept on `req.context`), masq `endpoints.ts:162` (an endpoint marking its own request), and organizations `organizations.ts:352`, `:389` and `members.ts:429` (nested writes that must keep the same `req`, since the plugin marks internal writes in a WeakMap keyed on it). Three are low-risk false hits: polyglot `requests.ts:45` and `review.ts:107`, and signup `collections.ts:193` (nested deletes in after-hooks of plugins that set flags elsewhere). A first version also flagged watchlist `covers.ts:284` through `ctx.req`; only `args.req` and `hookArgs.req` now count as a hook's own argument.
+- Gaps skipped: REST and GraphQL over a real HTTP server (Payload's own handler and resolvers run in process), SQL adapters, localized fields and fields in arrays or blocks (the check reports them not checked and the docs say so), and expression-bodied hooks without braces in the lint.
+
 ## 2026-11-28 (K891, only the rows a check made itself are deleted)
 
 | Promise | Tests |
