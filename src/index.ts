@@ -11,7 +11,8 @@ export { forgedCredentials, runCredentialCheck, type CredentialTarget, type Forg
 export { checkAdminExposure, checkClientSecrets, checkCookies, checkCors, checkGraphql, checkHeaders, checkOpenRedirects, checkUploads, scanUserContent, CONTENT_PATTERNS, SECRET_PATTERNS, type Answer, type Ask } from './checks.js'
 export { HOST_ANSWERS, TRANSACTIONS_REQUIRED, isDatabaseError, isRefusal, isTransactionError, isValidationError, runHostRuleCheck, runResponseDifferenceProbe, runContextLeakCheck, runServerBackDoorCheck, runTransactionCheck, type DifferenceOperation, type GoAheadName, type HostAnswer, type HostAnswerName, type HostRuleOption, type ProtectedCollection } from './review.js'
 export { payloadIdOperations, runDuplicateCreateRulesCheck, runDuplicateFieldCopyCheck, runExistenceAnswerCheck, runNoChangeWriteCheck, type DuplicateCreateRulesTarget, type DuplicateFieldCopyTarget, type DuplicateTarget, type ExistenceTarget, type IdOperation, type NoChangeWriteTarget } from './records.js'
-export { lintDirectory, lintSource, stripComments } from './lint.js'
+export { lintDirectory, lintSource, stripComments, writesContextFlags } from './lint.js'
+export { OPT_IN_URL_CANARIES, UNSAFE_URL_CANARIES, runUrlSchemeCheck, urlProblem, type UrlCanary, type UrlSchemeOptions, type UrlSchemeTarget } from './urls.js'
 export { fingerprint, recordFindings, retest, runSuite, whitehat, type Suite, type WhitehatOptions, type WriteSuite } from './alerts.js'
 
 export type Severity = 'critical' | 'high' | 'medium' | 'low' | 'info'

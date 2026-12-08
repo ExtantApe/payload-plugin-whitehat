@@ -23,7 +23,7 @@ describe('the docs match the code', () => {
       .filter((_, i) => i % 2 === 1)
       .join('\n')
     const count = (pattern: RegExp) => (code.match(pattern) ?? []).length
-    const calls = count(/\brun(ServerBackDoor|NoChangeWrite|ExistenceAnswer|DuplicateCreateRules|DuplicateFieldCopy)Check\(/g)
+    const calls = count(/\brun(ServerBackDoor|NoChangeWrite|ExistenceAnswer|DuplicateCreateRules|DuplicateFieldCopy|UrlScheme)Check\(/g)
     expect(calls).toBeGreaterThan(0)
     expect(count(/allowWrites: true/g)).toBe(calls)
   })
