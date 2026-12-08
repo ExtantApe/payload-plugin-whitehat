@@ -19,7 +19,7 @@ Default severities: critical (data or accounts at risk now), high (private data 
 | uploads | Upload types and sizes are limited; SVGs can't run scripts | high | automated (`checkUploads`, from the config) |
 | ssrf | Fields that take a URL can't make the server fetch private addresses | high | planned |
 | stored-xss | User-written text can't carry scripts or event handlers into pages | high | automated (`scanUserContent`: flags, never copies the text) |
-| unsafe-url-scheme | Link fields (url, href, link, website, or ones the caller names) don't keep `javascript:`, `data:`, `vbscript:`, protocol-relative or user-and-password links through the Local API, REST or GraphQL; only `allowSchemes` (default http and https) pass (K892, 2026-12-08) | high | automated (`runUrlSchemeCheck`) |
+| unsafe-url-scheme | Link fields (url, href, link, website, or ones the caller names) don't keep `javascript:`, `data:`, `vbscript:`, protocol-relative or user-and-password links (in any case, with control characters or newlines mixed in, or with backslashes) through the Local API, REST or GraphQL; only `allowSchemes` (default http and https) pass, and so do relative paths, `#` links and `?` links. Link fields in arrays, blocks, many-valued or localized fields are reported not checked (K892, 2026-12-08) | high | automated (`runUrlSchemeCheck`) |
 | guessable-ids | Records reachable by guessing ids in URLs are only ones meant to be public | medium | planned |
 | open-redirect | Redirect parameters only go to the site's own pages | medium | automated (`checkOpenRedirects`) |
 | graphql-limits | GraphQL depth and complexity are capped; introspection off in production | medium | automated for introspection (`checkGraphql`); depth and complexity planned |

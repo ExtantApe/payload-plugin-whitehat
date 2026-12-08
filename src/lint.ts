@@ -26,9 +26,14 @@ import type { Finding } from './index.js'
  *       Reads are skipped (they keep false hits down), and so is a function that takes `req` as its own parameter
  *       (an endpoint or a helper) or that assigns a new `req` before the call.
  *    c. An assignment to `req.context.x`, `req.context[...]` or `req.context` itself, compound ones included, and
- *       `Object.assign(req.context, ...)`. Not after `req` was assigned again earlier in the same function.
- *    A hit is skipped when the line above it, or its own line, says `whitehat-allow context-on-shared-req: <why>`
- *    in a comment. The reason is required; lintDirectory's pass finding counts the skipped hits.
+ *       `Object.assign(req.context, ...)`. Not after `req` was assigned again earlier in the same function. The same
+ *       writes through a hook's destructured `context` argument, or a `context` taken from `req`, count as well.
+ *    A hit is skipped when a comment on its own line, or a line directly above that holds only a comment, says
+ *    `whitehat-allow context-on-shared-req: <why>`. The reason is required; lintDirectory's pass finding counts the
+ *    skipped hits, and lintSource doesn't list them.
+ *
+ * Limits: `req` is known only by that name, a Payload instance only as `payload`, and a hook's argument object only
+ * as `args` or `hookArgs`.
  */
 
 /** Blanks comments and keeps every newline, so line numbers stay right. */
@@ -98,56 +103,110 @@ function earlierQuery(src: string, start: number, end: number): boolean {
   return false
 }
 
-/** Where the function that holds `index` starts, and whether it is a hook (see rule 3b). Walks out through braces that are blocks, objects or callbacks without `req`. */
-function enclosingFunction(src: string, index: number): { body: number; hook: boolean } {
+/**
+ * The parameters of the function whose body opens at `open`: a single name (`req => {`) or the text between the
+ * round brackets. Null when the brace isn't a function body (a block after if or for, an object, a class).
+ */
+function paramsAt(src: string, open: number): { single: boolean; text: string } | null {
+  const before = src.slice(Math.max(0, open - 300), open)
+  const single = /(?:^|[^\w$.])([A-Za-z_$][\w$]*)\s*=>\s*$/.exec(before)
+  if (single) return { single: true, text: single[1]! }
+  const close = /\)\s*(?::\s*[^=(){};]*?)?(?:=>)?\s*$/.exec(before)
+  if (!close) return null
+  const end = open - before.length + close.index
+  let depth = 0
+  let start = -1
+  for (let i = end; i >= 0; i--) {
+    if (src[i] === ')') depth++
+    else if (src[i] === '(') {
+      depth--
+      if (depth === 0) {
+        start = i
+        break
+      }
+    }
+  }
+  if (start < 0 || /\b(?:if|for|while|switch|catch|with)\s*$/.test(src.slice(Math.max(0, start - 12), start))) return null
+  return { single: false, text: src.slice(start + 1, end) }
+}
+
+/** Each brace that opens a block around `index`, nearest first, up to 60. */
+function* bracesAround(src: string, index: number): Generator<number> {
   let at = index
   for (let n = 0; n < 60; n++) {
     const open = enclosingStart(src, at)
-    if (open <= 0 && src[0] !== '{') return { body: 0, hook: false }
-    const before = src.slice(Math.max(0, open - 300), open)
-    const single = /(?:^|[^\w$.])([A-Za-z_$][\w$]*)\s*=>\s*$/.exec(before)
-    if (single) {
-      if (single[1] === 'req') return { body: open, hook: false }
-    } else {
-      const close = /\)\s*(?::\s*[^=(){};]*?)?(?:=>)?\s*$/.exec(before)
-      if (close) {
-        const end = open - before.length + close.index
-        let depth = 0
-        let start = -1
-        for (let i = end; i >= 0; i--) {
-          if (src[i] === ')') depth++
-          else if (src[i] === '(') {
-            depth--
-            if (depth === 0) {
-              start = i
-              break
-            }
-          }
-        }
-        const keyword = /\b(?:if|for|while|switch|catch|with)\s*$/.test(src.slice(Math.max(0, start - 12), start))
-        if (start >= 0 && !keyword) {
-          const params = src.slice(start + 1, end)
-          if (/^\s*\{[\s\S]*\breq\b[\s\S]*\}/.test(params)) return { body: open, hook: true }
-          if (/\breq\b/.test(params)) return { body: open, hook: false }
-        }
-      }
-    }
+    if (open <= 0 && src[0] !== '{') return
+    yield open
     at = open
   }
-  return { body: 0, hook: false }
+}
+
+/** How far back the `req` reassignment scan reaches when no function with `req` is found around a hit. */
+const REASSIGN_WINDOW = 2000
+
+/**
+ * Where the function that holds `index` starts, and whether it is a hook (see rule 3b). Walks out through braces that
+ * are blocks, objects or callbacks without `req`. With no function that takes `req`, `body` is a fixed window
+ * back, so the reassignment scan doesn't read the whole file.
+ */
+function enclosingFunction(src: string, index: number): { body: number; hook: boolean } {
+  for (const open of bracesAround(src, index)) {
+    const p = paramsAt(src, open)
+    if (!p) continue
+    if (p.single) {
+      if (p.text === 'req') return { body: open, hook: false }
+    } else {
+      if (/^\s*\{[\s\S]*\breq\b[\s\S]*\}/.test(p.text)) return { body: open, hook: true }
+      if (/\breq\b/.test(p.text)) return { body: open, hook: false }
+    }
+  }
+  return { body: Math.max(0, index - REASSIGN_WINDOW), hook: false }
 }
 
 /** `req` given a new value (`req = childReq(req)`, `const req = isolateObjectProperty(...)`) between `from` and `to`. */
 const reassigned = (src: string, from: number, to: number) => /(?:^|[^\w$.])req\s*=(?![=>])\s*[\w$.]+\s*\(/.test(src.slice(from, to))
 
+/** `context` taken as a plain name in an object pattern's own text: `{ doc, context }`, `{ context = {} }`. */
+const takesContext = (pattern: string) => /(?:^|[{,])\s*context\s*(?:[,}=]|$)/.test(pattern)
+/** `const { context } = req`, `const { context } = args.req` or `const context = req.context`. */
+const CONTEXT_FROM_REQ = /\b(?:const|let|var)\s*(?:\{([^{}]*)\}\s*=\s*(?:[\w$]+\s*\.\s*)*req\b(?!\s*\.\s*[\w$])|context\s*=\s*(?:[\w$]+\s*\.\s*)*req\s*\.\s*context\b)/g
+/** Any other binding named `context`: `const context = ...`, or a pattern that takes it from something else. */
+const OTHER_CONTEXT = /\b(?:const|let|var)\s*(?:context\b|\{[^{}]*(?:^|[{,])\s*context\s*[,}=][^{}]*\}\s*=)/
+
+/**
+ * Whether a bare `context` at `index` is the request's own `req.context`: taken from a hook's argument
+ * (`async ({ doc, context }) => {...}`), or from a `req` in the same function or one around it. A parameter or
+ * binding called `context` that comes from elsewhere stops the walk.
+ */
+function sharedContext(src: string, index: number): boolean {
+  for (const open of bracesAround(src, index)) {
+    const body = src.slice(open, index)
+    for (const m of hitsOf(body, CONTEXT_FROM_REQ)) if (m[1] === undefined || takesContext(m[1])) return true
+    if (OTHER_CONTEXT.test(body)) return false
+    const p = paramsAt(src, open)
+    if (!p) continue
+    if (p.single) {
+      if (p.text === 'context') return false
+    } else if (/^\s*\{/.test(p.text) && takesContext(p.text.trim().replace(/^\{|\}$/g, '').replace(/\{[^{}]*\}/g, ''))) return true
+    else if (/\bcontext\b/.test(p.text)) return false
+  }
+  return false
+}
+
 const SHARED_REQ = /[{,]\s*req\s*(?:[,}]|:\s*(?:[\w$]+\.)*req\b(?!\s*[.(]))/
 const CONTEXT_KEY = /[{,]\s*context\s*[:,}]/
 const LOCAL_CALL = /\.(?:find|findByID|findOne|count|create|update|delete|duplicate|findGlobal|updateGlobal|findVersions|restoreVersion)\s*\(/g
 const LOCAL_WRITE = /\bpayload\s*\.\s*(?:create|update|delete|duplicate|updateGlobal|restoreVersion|restoreGlobalVersion)\s*\(/g
-const CONTEXT_ASSIGN = /(?:\breq\.context\s*(?:\.\s*[A-Za-z_$][\w$]*|\[[^\]\n]*\])?\s*(?:\|\||&&|\?\?|[-+*/%])?=(?![=>])|\bObject\.assign\s*\(\s*(?:[\w$]+\.)*req\.context\b)/g
+// One optional member, then the assignment. Each run of spaces belongs to one place only, so a long run stays quick.
+const CONTEXT_ASSIGN = /(?:\breq\.context\s*(?:\.\s*[A-Za-z_$][\w$]*\s*|\[[^\]\n]*\]\s*)?(?:\|\||&&|\?\?|[-+*/%])?=(?![=>])|\bObject\.assign\s*\(\s*(?:[\w$]+\.)*req\.context\b)/g
+/** A write to a plain `context` name's flags (`context.x = ...`, `Object.assign(context, ...)`); counted only when `sharedContext` says it is req.context. */
+const BARE_CONTEXT_ASSIGN = /(?:(?<![\w$.])context\s*(?:\.\s*[A-Za-z_$][\w$]*\s*|\[[^\]\n]*\]\s*)(?:\|\||&&|\?\?|[-+*/%])?=(?![=>])|\bObject\.assign\s*\(\s*context\b(?!\s*\.))/g
 /** Making sure the object exists (`req.context = req.context ?? {}`, `req.context ||= {}`) changes no flag. */
 const ENSURE_ONLY = /^req\.context\s*(?:(?:\|\||\?\?)=\s*\{\s*\}|=\s*req\.context\s*(?:\|\||\?\?)\s*\{\s*\})/
-const ALLOW = /whitehat-allow\s+context-on-shared-req\s*:\s*\S.{2,}/
+/** The skip comment, in a comment on the hit's own line. */
+const ALLOW = /(?:\/\/|\/\*).*?whitehat-allow\s+context-on-shared-req\s*:\s*\S.{2,}/
+/** A line that holds nothing but a comment. */
+const COMMENT_ONLY = /^\s*(?:\/\/.*|\/\*.*\*\/\s*)$/
 
 /** Every match of a global pattern in `text`, in order (a plain exec loop). */
 function hitsOf(text: string, pattern: RegExp): RegExpExecArray[] {
@@ -165,6 +224,7 @@ export function writesContextFlags(source: string): boolean {
   const src = stripComments(source)
   for (const hit of hitsOf(src, LOCAL_CALL)) if (CONTEXT_KEY.test(balanced(src, hit.index! + hit[0].length - 1))) return true
   for (const hit of hitsOf(src, CONTEXT_ASSIGN)) if (!ENSURE_ONLY.test(src.slice(hit.index!, hit.index! + 60))) return true
+  for (const hit of hitsOf(src, BARE_CONTEXT_ASSIGN)) if (sharedContext(src, hit.index!)) return true
   return false
 }
 
@@ -178,7 +238,9 @@ function lintFile(path: string, source: string, shared: Map<string, string>, wri
   const suppressed: string[] = []
   const add = (check: string, title: string, index: number, how: string) => {
     const line = lineOf(src, index)
-    if (check === 'context-on-shared-req' && [raw[line - 1], raw[line - 2]].some((l) => l !== undefined && ALLOW.test(l))) {
+    const own = raw[line - 1]
+    const above = raw[line - 2]
+    if (check === 'context-on-shared-req' && ((own !== undefined && ALLOW.test(own)) || (above !== undefined && COMMENT_ONLY.test(above) && ALLOW.test(above)))) {
       suppressed.push(`${path}:${line}`)
       return
     }
@@ -244,6 +306,11 @@ function lintFile(path: string, source: string, shared: Map<string, string>, wri
     if (ENSURE_ONLY.test(src.slice(hit.index!, hit.index! + 60))) continue
     if (reassigned(src, enclosingFunction(src, hit.index!).body, hit.index!)) continue
     add('context-on-shared-req', 'Code writes to req.context directly', hit.index!, `req.context belongs to the whole request: a flag written here stays on for every later operation on it, the caller’s and a bulk update’s other documents included. Set it on a child request (isolateObjectProperty(req, ['context'])), or pass it as context on a call that has its own req.${ALLOW_HINT}`)
+  }
+  // 3c, through a plain name: a hook's context argument, or context taken from req, is req.context itself.
+  for (const hit of hitsOf(src, BARE_CONTEXT_ASSIGN)) {
+    if (!sharedContext(src, hit.index!)) continue
+    add('context-on-shared-req', 'Code writes to req.context directly', hit.index!, `This context is the request’s own req.context (a hook’s context argument, or context taken from req), so a flag written here stays on for every later operation on the request, the caller’s and a bulk update’s other documents included. Set it on a child request (isolateObjectProperty(req, ['context'])), or pass it as context on a call that has its own req.${ALLOW_HINT}`)
   }
   return { findings: out, suppressed }
 }

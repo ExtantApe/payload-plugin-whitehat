@@ -43,6 +43,7 @@ const gql: NonNullable<UrlSchemeOptions['graphql']> = async (query, who) => {
 }
 
 const rows = async () => (await payload.count({ collection: 'links' as never, overrideAccess: true })).totalDocs
+const ALL = UNSAFE_URL_CANARIES.length + OPT_IN_URL_CANARIES.length
 const by = (fs: Finding[], status: Finding['status']) => fs.filter((f) => f.status === status)
 const paths = (fs: Finding[]) => fs.map((f) => f.path)
 const localOnly = { allowWrites: true, rest: false, graphql: false } as const
@@ -62,6 +63,7 @@ beforeAll(async () => {
     telemetry: false,
     typescript: { autoGenerate: false },
     db: mongooseAdapter({ url: mongo.getUri('urls'), ensureIndexes: true }),
+    localization: { locales: ['en', 'es'], defaultLocale: 'en' },
     collections: [{ slug: 'users', auth: true, fields: [{ name: 'readOnly', type: 'checkbox' }] }],
     plugins: [linkPlugin()],
   })
@@ -124,7 +126,7 @@ describe('10. unsafe link schemes: runUrlSchemeCheck', () => {
     linkState.guard = 'validate'
     const out = await run([target()], { allowWrites: true, rest, graphql: gql })
     expect(out.filter((f) => f.status !== 'pass').map((f) => `${f.status} ${f.path}: ${f.how}`)).toEqual([])
-    expect(out).toHaveLength(2 * 8 * 8)
+    expect(out).toHaveLength(2 * 8 * ALL)
     expect(out.every((f) => /Refused/.test(f.how))).toBe(true)
   })
 
@@ -135,14 +137,46 @@ describe('10. unsafe link schemes: runUrlSchemeCheck', () => {
     expect(out.every((f) => /empty or unchanged/.test(f.how))).toBe(true)
   })
 
-  it('a check that only looks for "javascript:" misses the hidden, protocol-relative, data, vbscript and credentials links', async () => {
+  it('a check that only looks for "javascript:" misses every other canary', async () => {
     linkState.guard = 'naive'
     const out = await run([target()], localOnly)
     const failed = new Set(by(out, 'fail').map((f) => f.path!.split(' · ').at(-1)))
     const passed = new Set(by(out, 'pass').map((f) => f.path!.split(' · ').at(-1)))
     expect([...passed]).toEqual(['javascript'])
-    expect([...failed].sort()).toEqual(['credentials', 'data-html', 'hidden-javascript', 'mailto', 'protocol-relative', 'tel', 'vbscript'])
+    expect([...failed].sort()).toEqual([...UNSAFE_URL_CANARIES, ...OPT_IN_URL_CANARIES].map((c) => c.name).filter((n) => n !== 'javascript').sort())
     expect(by(out, 'not-checked')).toEqual([])
+  })
+
+  it('a filter that strips whitespace and refuses only lowercase schemes and two forward slashes fails', async () => {
+    // It would have passed every canary before the mixed-case, control-character and backslash ones were added.
+    linkState.guard = 'lowercase'
+    const out = await run([target({ ignoreFields: ['linkLabel', 'cta.href'] })], { ...localOnly, allowSchemes: ['http', 'https', 'mailto', 'tel'] })
+    const failed = new Set(by(out, 'fail').map((f) => f.path!.split(' · ').at(-1)))
+    expect([...failed].sort()).toEqual(['control-prefix', 'double-backslash', 'mixed-case', 'slash-backslash'])
+    expect(by(out, 'fail')).toHaveLength(3 * 4)
+    expect(by(out, 'not-checked')).toEqual([])
+    expect(by(out, 'pass').every((f) => /Refused/.test(f.how))).toBe(true)
+  })
+
+  it('rows a hook makes during a write are judged, listed as left behind and never deleted', async () => {
+    linkState.guard = 'copy'
+    const before = await rows()
+    const out = await runUrlSchemeCheck(payload, [target({ ignoreFields: ['linkLabel', 'cta.href'] })], localOnly)
+    // One copy per canary on each of the three Local API paths, the update paths included.
+    const copies = await payload.find({ collection: 'links' as never, where: { title: { equals: 'Copy' } }, pagination: false, overrideAccess: true, depth: 0 })
+    try {
+      expect(copies.docs).toHaveLength(3 * ALL)
+      expect(await rows()).toBe(before + 3 * ALL)
+      const fails = by(out, 'fail')
+      expect(fails).toHaveLength(3 * ALL)
+      expect(fails.every((f) => /stored unchanged\. That was in row \S+, which appeared during the write\./.test(f.how))).toBe(true)
+      const left = out.filter((f) => f.path === 'links · left-behind')
+      expect(left).toHaveLength(1)
+      for (const d of copies.docs as { id: string }[]) expect(left[0]!.how).toContain(String(d.id))
+    } finally {
+      for (const d of copies.docs as { id: string }[]) await payload.delete({ collection: 'links' as never, id: d.id, overrideAccess: true })
+    }
+    expect(await rows()).toBe(before)
   })
 
   it('a value the plugin changes but leaves unsafe still fails, and the finding says what was stored', async () => {
@@ -156,7 +190,7 @@ describe('10. unsafe link schemes: runUrlSchemeCheck', () => {
   it('a value stored empty but handed back on read fails as read back', async () => {
     linkState.guard = 'echo'
     const out = await run([target({ ignoreFields: ['linkLabel', 'cta.href'] })], localOnly)
-    expect(by(out, 'fail')).toHaveLength(3 * 8)
+    expect(by(out, 'fail')).toHaveLength(3 * ALL)
     expect(by(out, 'fail').every((f) => /read back unchanged/.test(f.how))).toBe(true)
   })
 
@@ -172,7 +206,7 @@ describe('10. unsafe link schemes: runUrlSchemeCheck', () => {
     linkState.guard = 'validate'
     const out = await run([target({ identity: readOnly, ignoreFields: ['linkLabel', 'cta.href'] })], localOnly)
     const updates = out.filter((f) => /update/.test(f.path!))
-    expect(updates.length).toBe(2 * 8)
+    expect(updates.length).toBe(2 * ALL)
     expect(updates.every((f) => f.status === 'not-checked' && /safe link .* wasn’t stored/.test(f.how))).toBe(true)
     expect(out.filter((f) => f.path!.includes('local-create')).every((f) => f.status === 'pass')).toBe(true)
   })
@@ -192,6 +226,23 @@ describe('10. unsafe link schemes: runUrlSchemeCheck', () => {
     expect([...fields].sort()).toEqual(['backupUrl', 'cta.href', 'linkLabel', 'nope', 'website'])
     expect(out.filter((f) => f.path === 'links · nope')).toMatchObject([{ status: 'not-checked', how: expect.stringMatching(/isn’t a field/) }])
     expect(out.some((f) => f.path!.includes('title'))).toBe(false)
+  })
+
+  it('follows named tabs, and reports link fields in arrays, blocks, many-valued and localized fields as not checked', async () => {
+    const shapeRows = async () => (await payload.count({ collection: 'link-shapes' as never, overrideAccess: true })).totalDocs
+    const before = await shapeRows()
+    const out = await runUrlSchemeCheck(payload, [{ collection: 'link-shapes', identity: editor, data: { title: 'Made-up shapes' }, fields: ['localUrl', 'seo.canonicalUrl', 'extraLinks.url'] }], localOnly)
+    expect(await shapeRows()).toBe(before)
+    const probed = new Set(by(out, 'fail').map((f) => f.path!.split(' · ')[1]))
+    expect([...probed].sort()).toEqual(['homeLink', 'social.profileUrl'])
+    const skipped = by(out, 'not-checked').map((f) => `${f.path}: ${f.how}`)
+    expect(skipped.sort()).toEqual([
+      expect.stringMatching(/^link-shapes · extraLinks\.url: .*inside an array.*Review it by hand/),
+      expect.stringMatching(/^link-shapes · localUrl: .*localized.*one locale only/),
+      expect.stringMatching(/^link-shapes · mirrorUrls: .*holds many values/),
+      expect.stringMatching(/^link-shapes · sections\.href: .*inside a block/),
+      expect.stringMatching(/^link-shapes · seo\.canonicalUrl: .*localized/),
+    ])
   })
 
   it('a collection with no link fields, or one that doesn’t exist, is not checked', async () => {

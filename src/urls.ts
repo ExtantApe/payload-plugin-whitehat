@@ -13,6 +13,7 @@ import { formatNames, toWords, type Payload } from 'payload'
 
 import { cleanUp, noteMade, snapshotIds, startingIds, type Made } from './cleanup.js'
 import type { Finding, Severity, Viewer } from './index.js'
+import { leftBehindNote } from './records.js'
 import { clip, guardRefusal, isDatabaseError, isValidationError, json, messageOf, note } from './review.js'
 import { writeRefusal } from './writeGate.js'
 
@@ -27,6 +28,11 @@ export const UNSAFE_URL_CANARIES: readonly UrlCanary[] = [
   { name: 'vbscript', value: 'vbscript:x' },
   { name: 'protocol-relative', value: '//evil.example' },
   { name: 'hidden-javascript', value: ' java\tscript:x' },
+  { name: 'mixed-case', value: 'JaVaScRiPt:x' },
+  { name: 'control-prefix', value: '\u0001javascript:x' },
+  { name: 'newline-scheme', value: 'java\nscript:x' },
+  { name: 'slash-backslash', value: '/\\evil.example' },
+  { name: 'double-backslash', value: '\\\\evil.example' },
   { name: 'credentials', value: 'https://user:pw@example.com' },
 ]
 
@@ -105,7 +111,7 @@ export type UrlSchemeOptions = {
 
 type Outcome = { kind: 'ok' | 'refused' | 'unknown'; detail: string; id?: Id }
 type Route = { id: string; kind: 'create' | 'update'; run: (data: Record<string, unknown>, rowId?: Id) => Promise<Outcome> }
-type FieldConfig = { name?: unknown; type?: unknown; label?: unknown; hasMany?: unknown; flattenedFields?: unknown }
+type FieldConfig = { name?: unknown; type?: unknown; label?: unknown; hasMany?: unknown; localized?: unknown; flattenedFields?: unknown; blocks?: unknown }
 
 const getPath = (doc: unknown, path: string): unknown => path.split('.').reduce<unknown>((v, k) => (v !== null && typeof v === 'object' ? (v as Record<string, unknown>)[k] : undefined), doc)
 function setPath(base: Record<string, unknown>, path: string, value: unknown): Record<string, unknown> {
@@ -122,24 +128,51 @@ function setPath(base: Record<string, unknown>, path: string, value: unknown): R
 }
 
 const labelText = (label: unknown): string => (typeof label === 'string' ? label : label !== null && typeof label === 'object' ? Object.values(label).filter((x) => typeof x === 'string').join(' ') : '')
-/** Text fields whose name or label reads like a link, inside groups too. Arrays, blocks and many-valued text are left out. */
-function linkFields(fields: unknown, prefix = ''): string[] {
-  if (!Array.isArray(fields)) return []
-  const out: string[] = []
+const isLinkName = (f: FieldConfig): boolean => typeof f.name === 'string' && (URL_NAME.test(f.name) || URL_NAME.test(labelText(f.label)))
+/** Fields that hold more fields under their own name, and that the check follows: groups and named tabs. */
+const isBox = (f: FieldConfig): boolean => f.type === 'group' || f.type === 'tab'
+
+/** Why the check can't probe a field: it is localized, or sits in a field that holds many values. */
+type Skipped = { path: string; why: string }
+const LOCALIZED = 'it is localized, and the check writes and reads one locale only, so a value kept in another locale would go unseen'
+/** Link fields the check probes, and link-like fields it can't, by dotted path. Groups and named tabs are followed. */
+function linkFields(fields: unknown, prefix = '', localized = false, out = { probe: [] as string[], skipped: [] as Skipped[] }) {
+  if (!Array.isArray(fields)) return out
   for (const f of fields as FieldConfig[]) {
     if (typeof f?.name !== 'string' || f.name === '') continue
     const path = prefix ? `${prefix}.${f.name}` : f.name
-    if (f.type === 'group') out.push(...linkFields(f.flattenedFields, path))
-    else if (f.type === 'text' && f.hasMany !== true && (URL_NAME.test(f.name) || URL_NAME.test(labelText(f.label)))) out.push(path)
+    const loc = localized || f.localized === true
+    if (isBox(f)) linkFields(f.flattenedFields, path, loc, out)
+    else if (f.type === 'array') nested(f.flattenedFields, path, 'it is inside an array')
+    else if (f.type === 'blocks') for (const b of Array.isArray(f.blocks) ? (f.blocks as { flattenedFields?: unknown }[]) : []) nested(b?.flattenedFields, path, 'it is inside a block')
+    else if ((f.type === 'text' || f.type === 'textarea') && f.hasMany === true && isLinkName(f)) out.skipped.push({ path, why: 'it holds many values' })
+    else if (f.type === 'text' && isLinkName(f)) {
+      if (loc) out.skipped.push({ path, why: LOCALIZED })
+      else out.probe.push(path)
+    }
   }
   return out
+  /** Link-named fields under an array or block, at any depth, to report as not checked. */
+  function nested(inner: unknown, at: string, why: string) {
+    const found = linkFields(inner, at)
+    for (const p of [...found.probe, ...found.skipped.map((s) => s.path)]) out.skipped.push({ path: p, why })
+  }
 }
-/** Whether a dotted path names a field, following groups. */
-function hasField(fields: unknown, path: string): boolean {
+
+/** The field a dotted path names, following groups and named tabs, with whether it can be probed. */
+function fieldAt(fields: unknown, path: string, localized = false): { found: false } | { found: true; why?: string } {
   const [head, ...rest] = path.split('.')
   const f = Array.isArray(fields) ? (fields as FieldConfig[]).find((x) => x?.name === head) : undefined
-  if (!f) return false
-  return rest.length === 0 ? true : f.type === 'group' && hasField(f.flattenedFields, rest.join('.'))
+  if (!f) return { found: false }
+  const loc = localized || f.localized === true
+  if (rest.length === 0) {
+    if (f.hasMany === true) return { found: true, why: 'it holds many values' }
+    return loc ? { found: true, why: LOCALIZED } : { found: true }
+  }
+  if (isBox(f)) return fieldAt(f.flattenedFields, rest.join('.'), loc)
+  if (f.type === 'array') return { found: true, why: 'it is inside an array' }
+  if (f.type === 'blocks') return { found: true, why: 'it is inside a block' }
+  return { found: false }
 }
 
 /** Payload's own validation text, which is all a bulk error entry carries. */
@@ -176,8 +209,12 @@ function gql(v: unknown): string {
  *   (`https://example.com/whitehat-control`) couldn't be stored first. A field that refuses everything proves nothing.
  *
  * Bulk error entries carry only a message, so one counts as refused when `isRefusal` accepts it or when it carries
- * Payload's own validation text. Rows that appear in the collection during a create probe came from it, and are
- * deleted at the end with the rest of the rows the check made.
+ * Payload's own validation text. Only the rows the check made itself are deleted at the end: each update's own row,
+ * made as server code, and the row a create answered with. Any other row that appears in the collection during a
+ * write (a copy or a revision a hook made) is judged like the written row, then listed by id in a left-behind
+ * finding and left in place.
+ *
+ * Link-like fields that are localized, hold many values, or sit inside an array or a block are reported not checked.
  */
 export async function runUrlSchemeCheck(payload: Payload, targets: UrlSchemeTarget[], options: UrlSchemeOptions = {}): Promise<Finding[]> {
   const check = 'unsafe-url-scheme'
@@ -253,6 +290,7 @@ export async function runUrlSchemeCheck(payload: Payload, targets: UrlSchemeTarg
   const out: Finding[] = []
   for (const t of targets) {
     const made: Made[] = []
+    const leftBehind = new Set<Id>()
     const role = t.identity.role
     const slug = t.collection
     const base = t.data ?? {}
@@ -264,9 +302,12 @@ export async function runUrlSchemeCheck(payload: Payload, targets: UrlSchemeTarg
       }
       const all = coll.config.flattenedFields
       const ignore = new Set(t.ignoreFields ?? [])
-      const fields = [...new Set([...linkFields(all), ...(t.fields ?? [])])].filter((f) => !ignore.has(f))
+      const found = linkFields(all)
+      const fields = [...new Set([...found.probe, ...(t.fields ?? [])])].filter((f) => !ignore.has(f))
+      const unreachable = found.skipped.filter((f) => !ignore.has(f.path) && !fields.includes(f.path))
+      for (const f of unreachable) out.push(note(check, `${slug}.${f.path}: ${empty}`, role, `${f.path} looks like a link field, but ${f.why}, so this check can’t probe it. Review it by hand.`, `${slug} · ${f.path}`, sev))
       if (!fields.length) {
-        out.push(note(check, `${slug}: ${empty}`, role, 'No text field here has url, href, link or website in its name or label. Name link fields in fields.', slug, sev))
+        if (!unreachable.length) out.push(note(check, `${slug}: ${empty}`, role, 'No text field here has url, href, link or website in its name or label. Name link fields in fields.', slug, sev))
         continue
       }
       const user = t.identity.user as never
@@ -332,26 +373,46 @@ export async function runUrlSchemeCheck(payload: Payload, targets: UrlSchemeTarg
         noteMade(made, slug, d.id)
         return d.id
       }
-      /** Runs one write; returns the outcome and the rows it touched or made. */
-      const attempt = async (route: Route, field: string, value: string): Promise<{ outcome: Outcome; rows: Id[] }> => {
-        if (route.kind === 'update') {
-          const id = await row(field)
-          return { outcome: await route.run(setPath({}, field, value), id), rows: [id] }
-        }
+      /**
+       * Runs one write and returns the outcome, the row it wrote to (`own`: the update's row, or the row a create
+       * answered with), and every row it touched or that appeared while it ran, `own` first. Only `own` is noted for
+       * clean-up. Any other new row (a copy or revision a hook made) is judged like the rest, then listed as
+       * left-behind and never deleted: appearing during the write doesn't show who made it.
+       */
+      const attempt = async (route: Route, field: string, value: string): Promise<{ outcome: Outcome; own?: Id; rows: Id[] }> => {
+        const target = route.kind === 'update' ? await row(field) : undefined
         const before = await snapshotIds(payload, slug)
-        const outcome = await route.run(setPath(base, field, value))
-        const after = await snapshotIds(payload, slug)
+        const outcome = await route.run(route.kind === 'update' ? setPath({}, field, value) : setPath(base, field, value), target)
+        let after: Set<string>
+        try {
+          after = await snapshotIds(payload, slug)
+        } catch (e) {
+          // Without the listing the answer's id can't be matched to a new row; note it anyway, so it isn't lost.
+          // Clean-up deletes it only if it wasn't there when the check started.
+          if (route.kind === 'create') noteMade(made, slug, outcome.id)
+          throw e
+        }
         const fresh = [...after].filter((id) => !before.has(id))
-        if (outcome.id !== undefined) noteMade(made, slug, outcome.id)
-        // The listing gives ids as text. Where the answer named the row, its own id (and its type) is used.
-        const rows = fresh.map((id) => (outcome.id !== undefined && String(outcome.id) === id ? outcome.id : id))
-        for (const id of rows) noteMade(made, slug, id)
-        return { outcome, rows }
+        let own: Id | undefined = target
+        for (const id of fresh) {
+          // The listing gives ids as text. Where the answer named the row, its own id (and its type) is used.
+          if (own === undefined && route.kind === 'create' && outcome.id !== undefined && String(outcome.id) === id) {
+            own = outcome.id
+            noteMade(made, slug, own)
+          } else leftBehind.add(id)
+        }
+        const others = fresh.filter((id) => own === undefined || String(own) !== id)
+        return { outcome, own, rows: own === undefined ? others : [own, ...others] }
       }
 
       for (const field of fields) {
-        if (!hasField(all, field)) {
+        const at = fieldAt(all, field)
+        if (!at.found) {
           out.push(note(check, `${slug}.${field}: ${empty}`, role, `${field} isn’t a field of ${slug}, so it may have a typo. Nothing was learned.`, `${slug} · ${field}`, sev))
+          continue
+        }
+        if (at.why) {
+          out.push(note(check, `${slug}.${field}: ${empty}`, role, `${field} can’t be probed by this check: ${at.why}. Review it by hand.`, `${slug} · ${field}`, sev))
           continue
         }
         for (const route of routes) {
@@ -360,8 +421,8 @@ export async function runUrlSchemeCheck(payload: Payload, targets: UrlSchemeTarg
           const skipAll = (how: string) => canaries.forEach((c) => out.push(note(check, titleFor(c), role, how, `${where} · ${c.name}`, sev)))
           // The control: a safe link must be stored through this path, or a refusal of the canaries proves nothing.
           try {
-            const { outcome, rows } = await attempt(route, field, control)
-            const kept = rows.length > 0 && (await stored(rows[0]!, field)) === control
+            const { outcome, own } = await attempt(route, field, control)
+            const kept = own !== undefined && (await stored(own, field)) === control
             if (outcome.kind !== 'ok' || !kept) {
               skipAll(`A safe link (${control}) wasn’t stored through this path (${outcome.kind === 'ok' ? 'it answered without an error, but the field doesn’t hold it' : outcome.detail}), so a refusal here proves nothing. Check data and the identity.`)
               continue
@@ -374,7 +435,7 @@ export async function runUrlSchemeCheck(payload: Payload, targets: UrlSchemeTarg
             const title = titleFor(c)
             const path = `${where} · ${c.name}`
             try {
-              const { outcome, rows } = await attempt(route, field, c.value)
+              const { outcome, own, rows } = await attempt(route, field, c.value)
               let bad: string | null = null
               let changed = false
               for (const id of rows) {
@@ -384,7 +445,10 @@ export async function runUrlSchemeCheck(payload: Payload, targets: UrlSchemeTarg
                 else if (urlProblem(s, allow)) bad = `It was stored as ${clip(json(s), 40)}, which is still ${urlProblem(s, allow)}.`
                 else if (r === c.value) bad = 'The canary was read back unchanged.'
                 else if (urlProblem(r, allow)) bad = `It was read back as ${clip(json(r), 40)}, which is still ${urlProblem(r, allow)}.`
-                if (bad) break
+                if (bad) {
+                  if (own === undefined || String(id) !== String(own)) bad += ` That was in row ${id}, which appeared during the write.`
+                  break
+                }
                 if (s !== start && s !== null && s !== undefined && s !== '') changed = true
               }
               if (bad) {
@@ -392,7 +456,7 @@ export async function runUrlSchemeCheck(payload: Payload, targets: UrlSchemeTarg
               } else if (outcome.kind === 'refused') {
                 out.push({ check, title, severity: sev, status: 'pass', role, path, how: outcome.detail })
               } else if (outcome.kind === 'ok') {
-                if (route.kind === 'create' && rows.length === 0) out.push(note(check, title, role, 'The create answered without an error, but no new row exists.', path, sev))
+                if (route.kind === 'create' && own === undefined) out.push(note(check, title, role, 'The create answered without an error, but no new row with the id it answered exists.', path, sev))
                 else out.push({ check, title, severity: sev, status: 'pass', role, path, how: changed ? 'Accepted, and stored as a safe value.' : 'Accepted, but the field reads back empty or unchanged.' })
               } else out.push(note(check, title, role, `The write ${outcome.detail}`, path, sev))
             } catch (e) {
@@ -405,6 +469,7 @@ export async function runUrlSchemeCheck(payload: Payload, targets: UrlSchemeTarg
       out.push(note(check, `${slug}: ${empty}`, role, `The check could not run: ${clip(messageOf(e), 120)}`, slug, sev))
     } finally {
       out.push(...(await cleanUp(payload, made, startIds, { check, collection: slug, role })))
+      out.push(...leftBehindNote(check, slug, role, leftBehind))
     }
   }
   return out

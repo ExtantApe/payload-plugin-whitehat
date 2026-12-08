@@ -172,6 +172,62 @@ describe('5. static lint: context-on-shared-req, nested writes and req.context a
     // The older shape (context with the shared req) can be skipped the same way.
     expect(lintSource('ctx.ts', src(allowed, "await req.payload.update({ collection: 'x', id, data, context: { skip: true }, req })"))).toEqual([])
   })
+  it('the whitehat-allow comment counts only on the hit’s own line, or on the line above when that line is only a comment', () => {
+    const allowed = '// whitehat-allow context-on-shared-req: a per-request queue our own afterChange reads'
+    const one = (lines: string[]) => lintSource('ctx.ts', ['export const h = async ({ req }) => {', ...lines.map((l) => `  ${l}`), '}'].join('\n'))
+    expect(one([`/* ${allowed.slice(3)} */`, 'req.context.queue = []'])).toEqual([])
+    // Code before the comment on the line above: the comment belongs to that line, not the hit.
+    expect(one([`req.context.a = 1 ${allowed}`, 'req.context.b = 2'])).toHaveLength(1)
+    // The phrase in a string, not a comment, skips nothing.
+    expect(one([`req.context.note = '${allowed.slice(3)}'`])).toHaveLength(1)
+  })
+
+  it('flags writes through a hook’s context argument and through context taken from req, and they turn rule 3b on', () => {
+    const titles = (src: string) => lintSource('ctx.ts', src).map((f) => `${f.title} ${f.path}`)
+    for (const src of [
+      'export const h = async ({ doc, context }) => {\n  context.flag = true\n}',
+      'export const h = async ({ context, req }: Args) => {\n  if (doc) {\n    context[KEY] = 1\n  }\n}',
+      'export const h = async ({ req }) => {\n  const { context } = req\n  context.x = true\n}',
+      'export const h = async (args) => {\n  const { context, user } = args.req\n  Object.assign(context, { x: true })\n}',
+      'export const h = async ({ req }) => {\n  const context = req.context\n  context.count += 1\n}',
+    ]) {
+      const line = src.split('\n').findIndex((l) => /context(\.|\[|,\s*\{)/.test(l) && !/const|=>/.test(l)) + 1
+      expect(titles(src), src).toEqual([`${ASSIGN} ctx.ts:${line}`])
+      expect(writesContextFlags(src), src).toBe(true)
+    }
+    // Such a write alone is enough for nested writes that pass the hook's req to count (rule 3b).
+    const both = "export const h = async ({ doc, req, context }) => {\n  context.skipAudit = true\n  await req.payload.update({ collection: 'x', id: doc.id, data: {}, req })\n}"
+    expect(titles(both)).toEqual([`${NESTED} ctx.ts:3`, `${ASSIGN} ctx.ts:2`])
+  })
+  it('stays quiet for a context that isn’t the request’s', () => {
+    for (const src of [
+      'export const h = async ({ doc, context }) => {\n  if (context.flag === true) return\n  const n = context.count <= 3\n}',
+      'export const h = async ({ doc, context: ctx }) => {\n  const context = {}\n  context.flag = true\n}',
+      'export const build = (context) => {\n  context.flag = true\n}',
+      'export const h = async ({ req }) => {\n  const context = makeContext()\n  context.flag = true\n}',
+      'export const h = async ({ req }) => {\n  const { context } = options\n  context.flag = true\n}',
+      'export const h = async ({ doc }) => {\n  other.context.flag = true\n}',
+      'export const h = async ({ doc, context }) => {\n  context = { fresh: true }\n}',
+    ]) {
+      expect(lintSource('ctx.ts', src), src).toEqual([])
+      expect(writesContextFlags(src), src).toBe(false)
+    }
+  })
+
+  it('a long run of spaces after req.context finishes fast', () => {
+    for (const tail of [';', '.x;', '= 1']) {
+      const src = `export const h = async ({ req }) => {\n  req.context${' '.repeat(50_000)}${tail}\n}`
+      const t = performance.now()
+      lintSource('ctx.ts', src)
+      writesContextFlags(src)
+      expect(performance.now() - t, tail).toBeLessThan(500)
+    }
+  })
+  it('a req reassigned far above, outside any function with req, doesn’t hide a write to req.context', () => {
+    const src = `req = childReq(base)\n${'const filler = 1\n'.repeat(400)}req.context.flag = true\n`
+    expect(lintSource('ctx.ts', src).map((f) => f.title)).toEqual([ASSIGN])
+  })
+
   it('lintDirectory says how many hits were skipped by comment, and where', () => {
     const dir = mkdtempSync(join(tmpdir(), 'whitehat-lint-'))
     dirs.push(dir)
