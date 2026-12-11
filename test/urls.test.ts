@@ -172,6 +172,7 @@ describe('10. unsafe link schemes: runUrlSchemeCheck', () => {
       expect(fails.every((f) => /stored unchanged\. That was in row \S+, which appeared during the write\./.test(f.how))).toBe(true)
       const left = out.filter((f) => f.path === 'links · left-behind')
       expect(left).toHaveLength(1)
+      expect(left[0]!.how).toContain('These rows may hold the canary value.')
       for (const d of copies.docs as { id: string }[]) expect(left[0]!.how).toContain(String(d.id))
     } finally {
       for (const d of copies.docs as { id: string }[]) await payload.delete({ collection: 'links' as never, id: d.id, overrideAccess: true })

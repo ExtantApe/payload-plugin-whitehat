@@ -86,6 +86,8 @@ A heuristic read of source text (never an edit) of every source file, helpers in
 - **A nested write in a hook that hands on the hook's own `req`.** In a plugin that writes context flags anywhere in the folder, a `payload.create`, `update`, `delete`, `duplicate`, `updateGlobal` or `restoreVersion` inside a hook that passes `req`, `req: req` or `req: args.req` shares one `req.context` with the outer operation. Pass a child request instead: `req: isolateObjectProperty(req, ['context'])`, or a helper that makes one (`req: childReq(req)`, `...internalCall(req)`). A hook here is a function that takes `req` from a destructured argument (`async ({ doc, req }) => {...}`), callbacks inside it included. Reads, endpoints and helpers that take `req` as their own parameter, and functions that assign a new `req` first, are skipped to keep false hits down.
 - **A write to `req.context`.** `req.context.x = ...`, `req.context[key] = ...`, `req.context = {...}`, compound assignments and `Object.assign(req.context, ...)`. The same writes through a hook's `context` argument count too, since Payload hands hooks `req.context` itself (`async ({ doc, context }) => { context.flag = true }`), and so do writes through `context` taken from `req` (`const { context } = req`, `const context = req.context`). Any of these also counts as the plugin writing context flags, for the nested-write shape above. Making sure the object exists (`req.context ??= {}`) is skipped, and so is a `context` that comes from somewhere else.
 
+The lint also follows `const { context } = args` and `const { req: { context } } = args`. It flags `delete`, `++`, `--`, compound assignments, and writes to nested properties on that shared context.
+
 Some code shares `req.context` on purpose, such as a per-request queue that only the plugin's own hooks read. Say so in a comment at the end of the hit's own line, or on the line directly above when that line holds only the comment, and the hit is skipped:
 
 ```ts
@@ -210,7 +212,14 @@ await runUrlSchemeCheck(payload, [{
 
 ## What to review by hand
 
-The runtime checks only see what they are told about. `CHECKLIST.md` lists the review items that go with sections 7 to 9.
+The lint can miss these cases.
+
+- A value used through another variable, such as an alias of `req`.
+- Property names computed at runtime.
+- Code written in syntax the lint cannot read.
+- Code run from a string, such as with `eval`.
+
+Runtime checks cover only the paths and answers they exercise. `CHECKLIST.md` lists the review items that go with sections 7 to 9.
 
 ## Running the lint in CI
 

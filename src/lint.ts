@@ -38,7 +38,57 @@ import type { Finding } from './index.js'
 
 /** Blanks comments and keeps every newline, so line numbers stay right. */
 export function stripComments(src: string): string {
-  return src.replace(/\/\*[\s\S]*?\*\/|(^|[^:\\])\/\/[^\n]*/g, (m, lead: string | undefined) => (lead ? lead : '') + m.slice(lead?.length ?? 0).replace(/[^\n]/g, ' '))
+  return scanComments(src).code
+}
+
+/** Keep quoted text intact and retain comment positions for the allow rule. */
+function scanComments(src: string): { code: string; comments: string } {
+  const code: string[] = []
+  const comments: string[] = []
+  const blank = (text: string) => text.replace(/[^\r\n]/g, ' ')
+  const token = /"(?:\\[\s\S]|[^"\\\r\n])*"|'(?:\\[\s\S]|[^'\\\r\n])*'|\/\*[\s\S]*?\*\/|(?<!\\)\/\/[^\r\n]*/y
+  let at = 0
+  let end = 0
+
+  function scanTemplate(): void {
+    while (at < src.length) {
+      const char = src[at++]
+      if (char === '`') return
+      if (char === '\\') at++
+      if (char === '$' && src[at] === '{') {
+        at++
+        scanCode(true)
+      }
+    }
+  }
+
+  function scanCode(inTemplate: boolean): void {
+    let braces = 0
+    while (at < src.length) {
+      const char = src[at++]
+      if (inTemplate && char === '}') {
+        if (braces === 0) return
+        braces--
+      }
+      if (inTemplate && char === '{') braces++
+      if (char === '`') scanTemplate()
+      if (char !== '/' && char !== '"' && char !== "'") continue
+      token.lastIndex = at - 1
+      const hit = token.exec(src)
+      if (!hit) continue
+      at = token.lastIndex
+      if (char !== '/') continue
+      const before = src.slice(end, hit.index)
+      code.push(before, blank(hit[0]))
+      comments.push(blank(before), hit[0])
+      end = at
+    }
+  }
+
+  scanCode(false)
+  code.push(src.slice(end))
+  comments.push(blank(src.slice(end)))
+  return { code: code.join(''), comments: comments.join('') }
 }
 
 /** Where the function around `index` starts: the nearest unmatched `{` before it. */
@@ -168,8 +218,8 @@ const reassigned = (src: string, from: number, to: number) => /(?:^|[^\w$.])req\
 
 /** `context` taken as a plain name in an object pattern's own text: `{ doc, context }`, `{ context = {} }`. */
 const takesContext = (pattern: string) => /(?:^|[{,])\s*context\s*(?:[,}=]|$)/.test(pattern)
-/** `const { context } = req`, `const { context } = args.req` or `const context = req.context`. */
-const CONTEXT_FROM_REQ = /\b(?:const|let|var)\s*(?:\{([^{}]*)\}\s*=\s*(?:[\w$]+\s*\.\s*)*req\b(?!\s*\.\s*[\w$])|context\s*=\s*(?:[\w$]+\s*\.\s*)*req\s*\.\s*context\b)/g
+/** Destructuring from a request or the hook arguments, or reading req.context directly. */
+const CONTEXT_FROM_REQ = /\b(?:const|let|var)\s*(?:\{([^{}]*)\}\s*=\s*(?:(?:[\w$]+\s*\.\s*)*req|args|hookArgs)\b(?!\s*\.\s*[\w$])|context\s*=\s*(?:[\w$]+\s*\.\s*)*req\s*\.\s*context\b|\{[^{}]*\breq\s*:\s*\{([^{}]*)\}[^{}]*\}\s*=\s*(?:args|hookArgs)\b(?!\s*\.\s*[\w$]))/g
 /** Any other binding named `context`: `const context = ...`, or a pattern that takes it from something else. */
 const OTHER_CONTEXT = /\b(?:const|let|var)\s*(?:context\b|\{[^{}]*(?:^|[{,])\s*context\s*[,}=][^{}]*\}\s*=)/
 
@@ -181,7 +231,11 @@ const OTHER_CONTEXT = /\b(?:const|let|var)\s*(?:context\b|\{[^{}]*(?:^|[{,])\s*c
 function sharedContext(src: string, index: number): boolean {
   for (const open of bracesAround(src, index)) {
     const body = src.slice(open, index)
-    for (const m of hitsOf(body, CONTEXT_FROM_REQ)) if (m[1] === undefined || takesContext(m[1])) return true
+    for (const m of hitsOf(body, CONTEXT_FROM_REQ)) {
+      if (enclosingStart(src, open + m.index!) !== open) continue
+      const pattern = m[1] ?? m[2]
+      if (pattern === undefined || takesContext(pattern)) return true
+    }
     if (OTHER_CONTEXT.test(body)) return false
     const p = paramsAt(src, open)
     if (!p) continue
@@ -197,10 +251,14 @@ const SHARED_REQ = /[{,]\s*req\s*(?:[,}]|:\s*(?:[\w$]+\.)*req\b(?!\s*[.(]))/
 const CONTEXT_KEY = /[{,]\s*context\s*[:,}]/
 const LOCAL_CALL = /\.(?:find|findByID|findOne|count|create|update|delete|duplicate|findGlobal|updateGlobal|findVersions|restoreVersion)\s*\(/g
 const LOCAL_WRITE = /\bpayload\s*\.\s*(?:create|update|delete|duplicate|updateGlobal|restoreVersion|restoreGlobalVersion)\s*\(/g
-// One optional member, then the assignment. Each run of spaces belongs to one place only, so a long run stays quick.
-const CONTEXT_ASSIGN = /(?:\breq\.context\s*(?:\.\s*[A-Za-z_$][\w$]*\s*|\[[^\]\n]*\]\s*)?(?:\|\||&&|\?\?|[-+*/%])?=(?![=>])|\bObject\.assign\s*\(\s*(?:[\w$]+\.)*req\.context\b)/g
+const MEMBER = String.raw`\s*(?:\.\s*[A-Za-z_$][\w$]*|\[[^\]\n]*\])`
+const ASSIGN = String.raw`(?:\|\||&&|\?\?|\*\*|>>>|<<|>>|[-+*/%&|^])?=(?![=>])`
+const CHANGE = String.raw`[^\S\r\n]*(?:\+\+|--)`
+const reqContext = String.raw`\breq\.context\b`
+const bareContext = String.raw`(?<![\w$.])context\b`
+const CONTEXT_ASSIGN = new RegExp(String.raw`${reqContext}(?:${MEMBER})*(?:\s*${ASSIGN}|${CHANGE})|\bdelete\s+${reqContext}(?:${MEMBER})+|\bObject\.assign\s*\(\s*(?:[\w$]+\.)*req\.context\b`, 'g')
 /** A write to a plain `context` name's flags (`context.x = ...`, `Object.assign(context, ...)`); counted only when `sharedContext` says it is req.context. */
-const BARE_CONTEXT_ASSIGN = /(?:(?<![\w$.])context\s*(?:\.\s*[A-Za-z_$][\w$]*\s*|\[[^\]\n]*\]\s*)(?:\|\||&&|\?\?|[-+*/%])?=(?![=>])|\bObject\.assign\s*\(\s*context\b(?!\s*\.))/g
+const BARE_CONTEXT_ASSIGN = new RegExp(String.raw`${bareContext}(?:${MEMBER})+(?:\s*${ASSIGN}|${CHANGE})|\bdelete\s+${bareContext}(?:${MEMBER})+|\bObject\.assign\s*\(\s*context\b(?!\s*\.)`, 'g')
 /** Making sure the object exists (`req.context = req.context ?? {}`, `req.context ||= {}`) changes no flag. */
 const ENSURE_ONLY = /^req\.context\s*(?:(?:\|\||\?\?)=\s*\{\s*\}|=\s*req\.context\s*(?:\|\||\?\?)\s*\{\s*\})/
 /** The skip comment, in a comment on the hit's own line. */
@@ -231,16 +289,17 @@ export function writesContextFlags(source: string): boolean {
 type LintResult = { findings: Finding[]; suppressed: string[] }
 
 function lintFile(path: string, source: string, shared: Map<string, string>, writesContext: boolean): LintResult {
-  const src = stripComments(source)
-  const raw = source.split('\n')
+  const { code: src, comments } = scanComments(source)
+  const commentLines = comments.split('\n')
+  const codeLines = src.split('\n')
   const objects = new Map([...shared, ...collectObjects(src)])
   const out: Finding[] = []
   const suppressed: string[] = []
   const add = (check: string, title: string, index: number, how: string) => {
     const line = lineOf(src, index)
-    const own = raw[line - 1]
-    const above = raw[line - 2]
-    if (check === 'context-on-shared-req' && ((own !== undefined && ALLOW.test(own)) || (above !== undefined && COMMENT_ONLY.test(above) && ALLOW.test(above)))) {
+    const own = commentLines[line - 1]
+    const above = commentLines[line - 2]?.trim()
+    if (check === 'context-on-shared-req' && ((own !== undefined && ALLOW.test(own)) || (above !== undefined && !codeLines[line - 2]?.trim() && COMMENT_ONLY.test(above) && ALLOW.test(above)))) {
       suppressed.push(`${path}:${line}`)
       return
     }

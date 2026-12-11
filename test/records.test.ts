@@ -537,7 +537,7 @@ describe('rows added while a check runs', () => {
     const [note, ...more] = leftBehind(found)
     expect(more).toEqual([])
     expect(note).toMatchObject({ check, path: 'parcels · left-behind', status: 'not-checked', severity: 'low', role: 'other', title: 'parcels: rows this check didn’t make' })
-    expect(note!.how).toBe(`${mine.length} records appeared in parcels during this check that it didn't make (from your code, hooks or other writers). Remove them: ${mine.join(', ')}.`)
+    expect(note!.how).toBe(`${mine.length} records appeared in parcels during this check that it didn't make (from your code, hooks or other writers). These rows may hold the canary value. Remove them: ${mine.join(', ')}.`)
     for (const id of mine) expect(await byId('parcels', id)).toBeTruthy()
   }
 

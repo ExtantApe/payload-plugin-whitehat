@@ -2,6 +2,12 @@
 
 Newest first.
 
+## 2026-12-11 (PR 10 re-review)
+
+The suite now has 2207 cases (`npx vitest run`), 17 of them new. Baseline runs reproduced 13 failures across the new cases. Four cases protect existing behavior for real comments, reads, and an unrelated local variable. The clean-up test runs the URL check against a fixture that keeps rows in memory and throws on the read after delete. It checks the operation order and the reported row IDs. A separate test pins the canary warning.
+
+TypeScript passed and the whole suite passed, MongoDB suites included.
+
 ## 2026-12-08 (K892, unsafe link schemes and more of context-on-shared-req)
 
 | Promise | Tests |

@@ -524,7 +524,7 @@ async function tracking<T>(payload: Payload, collection: string, leftBehind: Set
 /** Rows that appeared during the check without it making them. They're named and left alone. */
 export function leftBehindNote(check: string, collection: string, role: string, ids: Set<Id>): Finding[] {
   if (!ids.size) return []
-  const how = `${ids.size} records appeared in ${collection} during this check that it didn't make (from your code, hooks or other writers). Remove them: ${[...ids].join(', ')}.`
+  const how = `${ids.size} records appeared in ${collection} during this check that it didn't make (from your code, hooks or other writers). These rows may hold the canary value. Remove them: ${[...ids].join(', ')}.`
   return [note(check, `${collection}: rows this check didn’t make`, role, how, `${collection} · left-behind`, 'low')]
 }
 
