@@ -9,7 +9,7 @@ import { clip, messageOf, note } from './review.js'
 
 type Id = string | number
 export type Made = { collection: string; id: Id }
-type Left = { made: Made; error: string }
+type Left = { made: Made; error: string; unconfirmed?: boolean }
 
 /** Ids present in a collection when the check started; nothing in here is ever deleted. */
 export async function snapshotIds(payload: Payload, collection: string): Promise<Set<string>> {
@@ -53,14 +53,16 @@ export async function removeMade(payload: Payload, made: Made[], start: Map<stri
     tried.add(key)
     const args = { collection: m.collection as never, id: m.id, overrideAccess: true, depth: 0, trash: true, context: { whitehatCleanup: true } }
     const find = async () => (await payload.findByID({ ...args, disableErrors: true })) as { id: Id } | null
+    let deleted = false
     try {
       const row = await find()
       // Already gone (a probe or a seed removed it), or the same row as a starting one under another spelling of its id.
       if (!row || before.has(String(row.id))) continue
       await payload.delete(args)
+      deleted = true
       if (await find()) left.push({ made: m, error: 'The delete answered without an error, but the record is still there' })
     } catch (e) {
-      left.push({ made: m, error: messageOf(e) })
+      left.push({ made: m, error: messageOf(e), unconfirmed: deleted })
     }
   }
   return left
@@ -70,6 +72,12 @@ export async function removeMade(payload: Payload, made: Made[], start: Map<stri
 export async function cleanUp(payload: Payload, made: Made[], start: Map<string, Set<string>>, finding: { check: string; collection: string; role: string }): Promise<Finding[]> {
   const left = await removeMade(payload, made, start)
   if (!left.length) return []
-  const how = `Couldn't remove ${left.length} records this check made: ids ${left.map((l) => String(l.made.id)).join(', ')}. ${clip(left[0]!.error, 100)}.`
+  const remaining = left.filter((row) => !row.unconfirmed)
+  const unconfirmed = left.filter((row) => row.unconfirmed)
+  const ids = (rows: Left[]) => rows.map((row) => String(row.made.id)).join(', ')
+  const details: string[] = []
+  if (remaining.length) details.push(`Couldn't remove ${remaining.length} records this check made: ids ${ids(remaining)}. ${clip(remaining[0]!.error, 100)}.`)
+  if (unconfirmed.length) details.push(`Clean-up could not be confirmed. These records may remain: ids ${ids(unconfirmed)}. ${clip(unconfirmed[0]!.error, 100)}.`)
+  const how = details.join(' ')
   return [note(finding.check, `${finding.collection}: clean-up`, finding.role, how, `${finding.collection} · clean-up`, 'low')]
 }

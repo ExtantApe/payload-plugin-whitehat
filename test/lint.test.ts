@@ -214,6 +214,47 @@ describe('5. static lint: context-on-shared-req, nested writes and req.context a
     }
   })
 
+  it.each([
+    ['double-quoted string', '"', 1],
+    ['single-quoted string', "'", 1],
+    ['template literal', '`', 1],
+    ['line comment', '//', 0],
+    ['block comment', '/*', 0],
+  ] as const)('recognizes the skip marker in a %s', (_, delimiter, count) => {
+    const marker = 'whitehat-allow context-on-shared-req: used by the next hook'
+    const line = delimiter === '//'
+      ? `req.context.flag = true // ${marker}`
+      : delimiter === '/*'
+        ? `req.context.flag = true /* ${marker} */`
+        : `req.context.flag = ${delimiter}// ${marker}${delimiter}`
+    expect(lintSource('ctx.ts', line)).toHaveLength(count)
+  })
+
+  it('ignores a skip marker in a nested template and accepts a real comment in an interpolation', () => {
+    const marker = 'whitehat-allow context-on-shared-req: used by the next hook'
+    expect(lintSource('ctx.ts', 'req.context.flag = `${`// ' + marker + '`}`')).toHaveLength(1)
+    expect(lintSource('ctx.ts', 'req.context.flag = `${true /* ' + marker + ' */}`')).toHaveLength(0)
+  })
+
+  it.each([
+    ['context from args', 'const { context } = args', 'context.x = 1', true],
+    ['context nested under args.req', 'const { req: { context } } = args', 'context.x = 1', true],
+    ['delete', 'const { context } = req', 'delete context.x', true],
+    ['increment', 'const { context } = req', 'context.count++', true],
+    ['decrement', 'const { context } = req', 'context.count--', true],
+    ['compound assignment', 'const { context } = args', 'context.count += 1', true],
+    ['nested member write', 'const { context } = req', 'context.a.b = 1', true],
+    ['read', 'const { context } = args', 'return context.x', false],
+    ['unrelated local', 'const { context } = options', 'context.a.b = 1', false],
+  ] as const)('checks context binding and mutation for %s', (name, binding, statement, flagged) => {
+    const signature = name === 'unrelated local' ? 'function build(options)' : 'function hook(args, req)'
+    const src = `${signature} {\n  ${binding}\n  ${statement}\n}`
+    const found = lintSource('ctx.ts', src)
+    if (flagged) expect(found).toMatchObject([{ check: 'context-on-shared-req', title: ASSIGN, path: 'ctx.ts:3' }])
+    else expect(found).toEqual([])
+    expect(writesContextFlags(src)).toBe(flagged)
+  })
+
   it('a long run of spaces after req.context finishes fast', () => {
     for (const tail of [';', '.x;', '= 1']) {
       const src = `export const h = async ({ req }) => {\n  req.context${' '.repeat(50_000)}${tail}\n}`
