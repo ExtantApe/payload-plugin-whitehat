@@ -68,6 +68,10 @@ describe('untrusted credentials', () => {
     expect(collections({ authCollection: 'members' })).toEqual(['members', 'members'])
   })
 
+  it('refuses an authCollection that is not a collection slug', () => {
+    for (const bad of ['', ' ', 'a;b', 'x\r\nSet-Cookie: evil=1', 'a'.repeat(65), 0 as unknown as string, {} as unknown as string]) expect(() => forgedCredentials({ authCollection: bad })).toThrow(/collection slug/)
+  })
+
   it('makes forged tokens that look real but aren’t, and never reports a failed request as safe', async () => {
     const tokens = forgedCredentials().map((f) => /payload-token=([^;]+)/.exec(f.headers.cookie ?? '')?.[1]).filter(Boolean) as string[]
     expect(tokens.filter((t) => t.split('.').length === 3 && t.length > 40)).toHaveLength(2)

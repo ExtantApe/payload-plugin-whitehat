@@ -42,6 +42,7 @@ function foreignJwt(claims: Record<string, unknown>) {
 export function forgedCredentials(o: { sessionCookie?: string; authCollection?: string; extraCookies?: Record<string, string> } = {}): Forgery[] {
   const name = o.sessionCookie ?? 'payload-token'
   const collection = o.authCollection ?? 'users'
+  if (typeof collection !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,63}$/i.test(collection)) throw new Error('authCollection must be a collection slug: letters, digits, - or _, up to 64 characters')
   const now = Math.floor(Date.now() / 1000)
   const sessions: [string, string][] = [
     ['a made-up session cookie', 'x'],
