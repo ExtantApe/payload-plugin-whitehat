@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **`forgedCredentials` takes `authCollection`.** The made-up session tokens named a `users` collection whatever the site called its login collection. Pass `authCollection: 'members'` (the slug) and they name that. Default is still `users`. Tested: one new test reads the claim out of the tokens. Not tested: against a site whose auth strategy reads the collection claim. A value that is not a plain slug (letters, digits, - or _, up to 64 characters) throws instead of being sent.
+
 ## 0.6.0 (2026-12-11)
 
 - Clean-up reports when it cannot confirm a delete and names the rows that may remain. Left-behind findings warn that rows may hold the canary value. The context lint recognizes skip markers in comments, catches more writes to shared context, and documents its limits.

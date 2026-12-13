@@ -277,3 +277,11 @@ Gaps: dependency advisories (planned); GraphQL depth and complexity (planned); t
 
 - Covered: `runContextLeakCheck` fails on a leaky afterChange hook in a 2-note bulk update and names the key (not the probe), passes when the hook isolates `req` or is off, honors `ignore`, reports a removed key, and is not-checked when the operation throws (`test/review.test.ts` section 6). Lint rule `context-on-shared-req`: seven cases, flagged and quiet (`test/lint.test.ts`).
 - Gaps skipped: nested context objects changed in place below the first level (the check compares one level deep, and says so in the docs).
+
+## 2026-12-13: authCollection
+
+`forgedCredentials` gained an `authCollection` option so the forged tokens name the site's own login collection.
+
+**Gap added:** a credentials test checks the collection claim by default and when set.
+
+**Skipped:** how a real site's auth reacts to the claim.

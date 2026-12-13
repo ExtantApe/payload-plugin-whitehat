@@ -36,16 +36,19 @@ function foreignJwt(claims: Record<string, unknown>) {
 
 /**
  * The forged credentials every target gets. `sessionCookie` is the auth cookie's name (Payload's default
- * `payload-token`); `extraCookies` are any other cookies the site's code might trust (role, tenant, preview).
+ * `payload-token`); `authCollection` is the slug of the site's login collection (default `users`), which the
+ * made-up session tokens name; `extraCookies` are any other cookies the site's code might trust (role, tenant, preview).
  */
-export function forgedCredentials(o: { sessionCookie?: string; extraCookies?: Record<string, string> } = {}): Forgery[] {
+export function forgedCredentials(o: { sessionCookie?: string; authCollection?: string; extraCookies?: Record<string, string> } = {}): Forgery[] {
   const name = o.sessionCookie ?? 'payload-token'
+  const collection = o.authCollection ?? 'users'
+  if (typeof collection !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,63}$/i.test(collection)) throw new Error('authCollection must be a collection slug: letters, digits, - or _, up to 64 characters')
   const now = Math.floor(Date.now() / 1000)
   const sessions: [string, string][] = [
     ['a made-up session cookie', 'x'],
     ['a malformed session cookie', 'not.a.jwt'],
-    ['an expired session token', foreignJwt({ id: 'whitehat-expired', collection: 'users', email: 'probe@example.invalid', iat: now - 7200, exp: now - 3600 })],
-    ['a session token signed by someone else', foreignJwt({ id: 'whitehat-foreign', collection: 'users', email: 'probe@example.invalid', iat: now, exp: now + 3600 })],
+    ['an expired session token', foreignJwt({ id: 'whitehat-expired', collection, email: 'probe@example.invalid', iat: now - 7200, exp: now - 3600 })],
+    ['a session token signed by someone else', foreignJwt({ id: 'whitehat-foreign', collection, email: 'probe@example.invalid', iat: now, exp: now + 3600 })],
   ]
   return [
     ...sessions.map(([label, value]) => ({ name: label, headers: { cookie: `${name}=${value}` } })),
